@@ -74,12 +74,15 @@ class Vidya(nn.Module):
 
     def reset_parameters(self):
         # Also rebuild nonpersistent RoPE buffers after FSDP meta materialization.
-        c = self.c
         for p in self.parameters():
             if p.ndim == 2:
                 nn.init.normal_(p, std=0.02)
             else:
                 nn.init.ones_(p)
+        self.reset_rope()
+
+    def reset_rope(self):
+        c = self.c
         h = c.width // c.heads
         device = self.tokens.weight.device
         freq = 10000 ** (-torch.arange(0, h, 2, device=device).float() / h)

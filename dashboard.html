@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vidya · Training monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10161d;color:#eef3f7;font:15px system-ui;font-variant-numeric:tabular-nums}
+main{max-width:1200px;margin:auto;padding:32px 4%}header,nav,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+strong{font-size:21px;letter-spacing:3px}strong span,.mint{color:#66e1c2}.gold{color:#ffbd78}
+select,button{background:#1e2b37;color:inherit;border:1px solid #3a4958;padding:9px 14px;border-radius:8px;font:inherit;max-width:65vw}
+button{cursor:pointer}button:hover{border-color:#66e1c2}h1{font-weight:550;letter-spacing:-1px;font-size:32px;margin:36px 0 6px}
+small,footer,p{color:#aebdca;font-size:14px}p{margin:6px 0 20px}section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:16px 0}
+#stats{grid-template-columns:repeat(4,minmax(0,1fr))}article{background:#18222d;border:1px solid #2c3945;border-radius:14px;padding:18px;min-width:0}
+b{display:block;margin-top:8px;font-size:clamp(18px,2vw,27px);font-weight:550;overflow-wrap:anywhere}
+progress{width:100%;height:7px;accent-color:#66e1c2}svg{width:100%;display:block;margin-top:12px}
+svg text{fill:#b2c3d0;font:12px system-ui}footer{margin-top:24px}#status{color:#bbcad5}
+@media(max-width:700px){#stats{grid-template-columns:repeat(2,minmax(0,1fr))}section{grid-template-columns:1fr}main{padding:20px 4%}}
+</style>
+<main>
+<header><strong><span>◈</span> VIDYA</strong><nav><select id="runs" aria-label="Training run"></select><button id="toggle">Pause updates</button></nav></header>
+<h1>Training monitor</h1><div class="line"><p id="context">Waiting for metrics</p><p id="status" role="status"></p></div>
+<progress id="progress" value="0" max="1" aria-label="Training progress"></progress>
+<section id="stats"></section>
+<section id="charts"></section>
+<footer><span id="checkpoint"></span><span id="notes"></span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), teal='#66e1c2', gold='#ffbd78';
+const fmt=x=>Number.isFinite(x)?x.toLocaleString('en-US',{maximumSignificantDigits:5}):'—';
+let paused=false, generation=0;
+async function get(path){const r=await fetch(path);if(!r.ok)throw Error();return r.json()}
+function node(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
+function plot(title,series){
+ const card=node('article','',$('charts'));node('div',title,card);
+ const points=series.flatMap(([rows,key])=>rows.filter(p=>Number.isFinite(p[key])).map(p=>[p.step,p[key]]));
+ if(!points.length){node('p','Waiting for samples',card);return}
+ let a=Infinity,b=-Infinity,c=Infinity,d=-Infinity;
+ for(const [x,y] of points){a=Math.min(a,x);b=Math.max(b,x);c=Math.min(c,y);d=Math.max(d,y)}
+ if(c===d){const pad=Math.abs(c)*.05||.01;c-=pad;d+=pad}
+ const X=x=>82+384*(x-a)/(b-a||1), Y=y=>166-146*(y-c)/(d-c);
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('viewBox','0 0 490 202');svg.setAttribute('role','img');svg.setAttribute('aria-label',title);card.append(svg);
+ function draw(tag,attrs,label=''){const e=document.createElementNS(svg.namespaceURI,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);e.textContent=label;svg.append(e)}
+ for(let i=0;i<=3;i++){const v=c+(d-c)*i/3,y=Y(v);draw('line',{x1:82,x2:466,y1:y,y2:y,stroke:'#354350'});draw('text',{x:0,y:y+4},Number(v.toPrecision(3)).toString())}
+ draw('text',{x:82,y:190},'Step '+a);if(b>a)draw('text',{x:466,y:190,'text-anchor':'end'},b)
+ for(const [rows,key,color] of series){
+ const coords=rows.filter(p=>Number.isFinite(p[key])).map(p=>[X(p.step),Y(p[key])]);if(!coords.length)continue;
+ draw('polyline',{points:coords.join(' '),fill:'none',stroke:color,'stroke-width':2});
+ const [cx,cy]=coords.at(-1);draw('circle',{cx,cy,r:3.5,fill:color})
+ }
+}
+function render(m){
+ const t=m.train.at(-1)||{},v=m.valid.at(-1)||{},sft=m.stage==='sft';
+ $('context').textContent=[m.profile||'Pending',sft?'Instruction tuning':'Pretraining',(m.world||'—')+' workers'].join('   ·   ');
+ $('status').textContent=m.age===null?'Waiting for log':(t.step===m.steps?'Final step logged · ':'')+'Last write '+m.age+' s ago';
+ $('progress').max=m.steps||1;$('progress').value=t.step||0;
+ $('stats').replaceChildren();$('charts').replaceChildren();
+ for(const [label,value] of [['Step',fmt(t.step)+' / '+fmt(m.steps)],['Training loss',fmt(t.loss)],['Validation loss',fmt(v.loss_nats)],[sft?'Target tokens / s':'Tokens / s',fmt(t.tokens_s)]]){
+ const card=node('article','',$('stats'));node('small',label,card);node('b',value,card)}
+ plot('Loss  ·  mint for training, amber for validation',[[m.train,'loss',teal],[m.valid,'loss_nats',gold]]);
+ plot('Throughput  ·  tokens per second',[[m.train,'tokens_s',teal]]);
+ plot('Gradient norm',[[m.train,'grad_norm',teal]]);plot('Learning rate',[[m.train,'lr',teal]]);
+ plot('Validation perplexity',[[m.valid,'perplexity',gold]]);plot('Validation accuracy  ·  fraction correct',[[m.valid,'accuracy',gold]]);
+ $('checkpoint').textContent='Latest checkpoint · '+(m.latest||'None yet');
+ $('notes').textContent=fmt(t.tokens_seen)+' tokens · '+m.train.length+' steps displayed · '+m.skipped+' invalid lines';
+}
+async function refresh(){const ticket=++generation;try{const data=await get('/metrics?run='+$('runs').value);if(ticket===generation)render(data)}
+catch{$('status').textContent='Cannot read metrics. Check the monitor server.'}}
+$('toggle').onclick=()=>{paused=!paused;$('toggle').textContent=paused?'Resume updates':'Pause updates';if(!paused)refresh()};
+$('runs').onchange=refresh;
+get('/runs').then(names=>{names.forEach((name,i)=>node('option',name,$('runs')).value=i);refresh();setInterval(()=>{if(!paused)refresh()},5000)}).catch(()=>{$('status').textContent='Run list unavailable'});
+</script></html>

@@ -26,7 +26,7 @@ def evaluate(rt, net, data, split, limit):
         if idx < count:
             totals[0] += nll
             totals[1] += (scores.argmax(-1) == target).sum()
-            totals[2] += target.numel()
+            totals[2] += (target != -100).sum()
     nll, correct, tokens = rt.sum(totals).tolist()
     loss = nll / tokens
     if not math.isfinite(loss):

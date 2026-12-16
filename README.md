@@ -34,7 +34,13 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | prepare.py | Deduplicate and split documents, learn BPE and pack token shards |
 | pretrain.py | Single-process pilot or sharded multi-GPU training |
 | evaluate.py | Score held-out next-token predictions from a saved checkpoint |
-| test_engine.py | Deferred CPU checks for the next development machine |
+| dashboard.py | Read-only local training charts for selected runs |
+| finetune.py | Supervised instruction tuning with assistant-only targets |
+| export.py | FP16, INT8 and packed INT4 SafeTensors bundles and dense loader |
+| test_engine.py and test_workflows.py | Deferred CPU checks for the next development machine |
+
+See [monitoring, fine-tuning and export](WORKFLOWS.md) for the dialogue format,
+launch commands, checkpoint requirements and quantization limits.
 
 ## Original standalone Colab pilot
 

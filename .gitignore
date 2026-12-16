@@ -23,3 +23,6 @@ runs/
 *.partial/
 manifest.json
 metrics.jsonl
+exports/
+*.sft
+*.partial
