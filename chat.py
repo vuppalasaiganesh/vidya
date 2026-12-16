@@ -12,6 +12,7 @@ import torch
 from inference import Engine, prompt_ids
 from documents import pdf_pages
 from knowledge import Library
+from local_media import LocalMedia
 from local_tools import enrich, options
 
 
@@ -67,11 +68,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         engine = self.server.engine
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
-                  "/chat.js": ("chat.js", "text/javascript")}
+                  "/chat.js": ("chat.js", "text/javascript"),
+                  "/media.js": ("media.js", "text/javascript")}
         if self.path in assets:
             file, mime = assets[self.path]
             self.headers_for(200, mime)
             self.wfile.write(Path(__file__).with_name(file).read_bytes())
+        elif self.path == "/media":
+            self.reply(dict(speech=bool(self.server.media.speech), vision=bool(self.server.media.vision)))
         elif self.path == "/library":
             self.reply({"items": self.server.library.items()})
         elif self.path == "/v1/models":
@@ -81,9 +85,42 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.error("Unknown route", 404)
 
+    def media_request(self):
+        if self.headers.get_content_type() != "application/octet-stream":
+            return self.error("Expected binary media.", 415)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 8_000_000:
+                return self.error("Media payload exceeds 8 MB or is empty.", 413)
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                return self.error("Incomplete media payload.")
+            if not self.server.lock.acquire(blocking=False):
+                return self.error("Wait for the current task to finish.", 429)
+            try:
+                if self.path == "/media/transcribe":
+                    result = self.server.media.transcribe(raw)
+                else:
+                    # Two-byte big-endian question length, UTF-8 question, image bytes.
+                    offset = 2 + int.from_bytes(raw[:2], "big")
+                    if offset > 6002 or offset >= size:
+                        return self.error("Invalid image payload.")
+                    result = self.server.media.describe(raw[offset:], raw[2:offset].decode("utf8"))
+            finally:
+                self.server.lock.release()
+        except ImportError:
+            return self.error("Install requirements-media.txt on the inference host.", 503)
+        except ValueError as exc:
+            return self.error(str(exc))
+        except Exception:
+            return self.error("Local media processing failed. Check model files and memory.", 500)
+        self.reply(result)
+
     def do_POST(self):
         if not self.local():
             return
+        if self.path in ("/media/transcribe", "/media/image"):
+            return self.media_request()
         if self.headers.get_content_type() != "application/json":
             return self.error("Use application/json.", 415)
         try:
@@ -193,10 +230,14 @@ if __name__ == "__main__":
     p.add_argument("--device", choices=["auto","cpu","mps","cuda"], default="auto")
     p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
     p.add_argument("--semantic", action="store_true", help="Index documents with local Vidya vectors")
+    p.add_argument("--speech-model", type=Path, help="Local faster-whisper model folder")
+    p.add_argument("--vision-model", type=Path, help="Local SmolVLM instruction model folder")
     args = p.parse_args()
+    media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.media = media
         server.library = Library(args.storage, engine if args.semantic else None)
         server.library.reindex()
         server.engine, server.lock, server.active = engine, threading.Lock(), {}

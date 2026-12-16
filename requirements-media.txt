@@ -1,0 +1,5 @@
+-r requirements-engine.txt
+faster-whisper>=1.1,<2
+transformers>=4.55,<5
+Pillow>=11.3
+torchvision>=0.22

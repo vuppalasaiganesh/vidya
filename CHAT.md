@@ -57,7 +57,7 @@ browser uses a separate POST /cancel with the stream ID. An optional system
 message can precede alternating user and assistant turns. Send full history
 ending in a user turn. Requests may contain up to 128 KiB of JSON.
 The server clips the response budget to available context and rejects a
-full prompt. It does not silently discard history. Standard external tool schemas, images, voice,
+full prompt. It does not silently discard history. [Voice and image controls](MEDIA.md) use separate local routes. Standard external tool schemas, image and audio attachments in chat messages,
 the Responses API and other optional OpenAI fields are unsupported.
 
 ## Runtime design and limits

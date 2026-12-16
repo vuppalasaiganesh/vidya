@@ -28,7 +28,12 @@ function message(role, text) {
       } catch { copy.textContent = 'Select text to copy'; }
       setTimeout(() => copy.textContent = 'Copy', 1600);
     };
-    row.append(copy);
+    const speak = document.createElement('button');
+    speak.type = 'button';
+    speak.className = 'readReply';
+    speak.textContent = 'Read aloud';
+    speak.onclick = () => playReply(content.textContent, speak);
+    row.append(copy, speak);
   }
   const remember = document.createElement('button');
   remember.textContent = 'Save note';
@@ -104,6 +109,8 @@ async function stream(job, messages, reply) {
 form.onsubmit = async event => {
   event.preventDefault();
   if (active) return cancel(active);
+  if (mediaBusy) return;
+  stopReading();
   const content = $('input').value.trim();
   if (!content || !model) return;
   const job = active = {stopped:false};
@@ -119,6 +126,10 @@ form.onsubmit = async event => {
     historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
       job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
+    if ($('aloud').checked && !job.stopped) {
+      try { playReply(reply.textContent,reply.parentElement.querySelector('.readReply')); }
+      catch { $('status').textContent = 'Local speech playback unavailable.'; }
+    }
     if ($('persist').checked) {
       try { await saveChat(); }
       catch { $('status').textContent = 'Browser storage unavailable. This exchange was not saved.'; }
@@ -143,6 +154,7 @@ $('input').onkeydown = e => {
 };
 $('temp').oninput = () => $('value').textContent = $('temp').value;
 $('clear').onclick = () => {
+  stopReading();
   currentChat = null;
   historyRows = [];
   $('thread').replaceChildren();

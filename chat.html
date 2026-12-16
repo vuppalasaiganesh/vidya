@@ -6,6 +6,7 @@
 <title>Vidya · Local chat</title>
 <link rel="stylesheet" href="/chat.css">
 <script src="/chat.js" defer></script>
+<script src="/media.js" defer></script>
 </head>
 <body>
 <header>
@@ -32,6 +33,16 @@
 <p id="notice" role="status"></p>
 <div id="items"></div>
 </dialog>
+<dialog id="photo" aria-labelledby="photoTitle">
+<div class="actions"><h2 id="photoTitle">Ask about an image</h2><button id="photoClose">Close</button></div>
+<p>Processed locally. Only text you choose to send enters chat history.</p>
+<input id="picture" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Select image">
+<canvas id="preview" hidden aria-label="Selected image preview"></canvas>
+<textarea id="photoQuestion" maxlength="1500" rows="2" aria-label="Image question" placeholder="What would you like to know about this image?"></textarea>
+<button id="analyze">Analyze image</button>
+<p id="photoResult" role="status"></p>
+<button id="include" hidden>Add result to draft</button>
+</dialog>
 <main>
 <section id="intro">
 <div class="mark" aria-hidden="true">✳</div>
@@ -53,6 +64,12 @@
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>
 <details><summary>Commands</summary>Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
+</div>
+<div class="mediaButtons">
+<button type="button" id="dictate" disabled>Dictate</button>
+<button type="button" id="discard" hidden>Discard</button>
+<button type="button" id="imageButton" disabled>Ask about image</button>
+<label><input type="checkbox" id="aloud">Read replies aloud</label>
 </div>
 <textarea id="input" aria-label="Message Vidya" rows="2" maxlength="16000" placeholder="Message Vidya…" disabled></textarea>
 <div class="actions"><label>Temperature <input type="range" min="0" max="1.5" step="0.1" value="0.7" id="temp"><output id="value">0.7</output></label>

@@ -47,3 +47,8 @@ dialog hr,dialog section{border:0;border-top:1px solid var(--line);margin:16px 0
 dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 #filter{width:100%}#conversations section{padding-bottom:8px}
 @media(max-width:760px){header{flex-wrap:wrap;gap:5px}header button,#clear{padding:7px 9px;font-size:13px}#model{order:3;width:100%;text-align:center}.options{gap:7px}}
+.mediaButtons{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.mediaButtons button{font-size:13px;padding:6px 10px}.mediaButtons input{width:auto}
+#dictate.recording{background:#9e392c;color:white}
+#preview{max-width:100%;max-height:27vh;margin:12px auto;border-radius:12px}
+#preview:not([hidden]){display:block}#photoResult{overflow-wrap:anywhere}
