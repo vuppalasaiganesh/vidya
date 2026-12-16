@@ -1,0 +1,95 @@
+"""Local user-managed notes and lexical retrieval over explicitly imported text."""
+from contextlib import contextmanager, closing
+from pathlib import Path
+import re
+import sqlite3
+
+
+def clean(value, maximum):
+    if (not isinstance(value, str) or not value.strip() or len(value) > maximum
+            or "\0" in value or "<eos>" in value):
+        raise ValueError(f"Use plain text between 1 and {maximum} characters without EOS markers.")
+    return value.strip()
+
+
+class Library:
+    def __init__(self, folder):
+        root = Path(folder).expanduser().resolve()
+        if root.is_relative_to(Path(__file__).resolve().parent):
+            raise ValueError("Choose a private storage directory outside the repository.")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = root / "vidya.sqlite3"
+        self.path.touch(mode=0o600, exist_ok=True)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS items(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+                  title TEXT NOT NULL, body TEXT NOT NULL,
+                  UNIQUE(kind,title));
+                CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
+                  item UNINDEXED, part UNINDEXED, title, body, tokenize='unicode61');
+            """)
+
+    @contextmanager
+    def connect(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+    def save(self, kind, title, text):
+        if kind not in ("memory", "document"):
+            raise ValueError("Choose memory or document.")
+        title = clean(title, 100)
+        text = clean(text, 500 if kind == "memory" else 1_000_000)
+        with self.connect() as db:
+            db.execute("""INSERT INTO items(kind,title,body) VALUES(?,?,?)
+                          ON CONFLICT(kind,title) DO UPDATE SET body=excluded.body""",
+                       (kind, title, text))
+            item = db.execute("SELECT id FROM items WHERE kind=? AND title=?",
+                              (kind, title)).fetchone()[0]
+            db.execute("DELETE FROM passages WHERE item=?", (item,))
+            for i, start in enumerate(range(0, len(text), 600), 1):
+                db.execute("INSERT INTO passages VALUES(?,?,?,?)",
+                           (item, i, title, text[start:start+720]))
+                if start+720 >= len(text):
+                    break
+        return item
+
+    def delete(self, item):
+        if type(item) is not int or not 0 < item < 2**63:
+            raise ValueError("Invalid item ID.")
+        with self.connect() as db:
+            db.execute("DELETE FROM passages WHERE item=?", (item,))
+            db.execute("DELETE FROM items WHERE id=?", (item,))
+
+    def items(self):
+        with self.connect() as db:
+            return [dict(r) for r in db.execute("""
+                SELECT id,kind,title,length(body) AS size,
+                       CASE WHEN kind='memory' THEN body END AS note
+                FROM items ORDER BY kind DESC,id DESC""")]
+
+    def search(self, query, kind, limit=4):
+        words = list(dict.fromkeys(w for w in re.findall(r"[^\W_]+", query.lower())
+                                   if len(w) <= 64 and w not in
+                                   {"the","a","an","what","are","is","in","of","and","my",
+                                    "to","how","for","do","does","i","on","it","about"}))[:24]
+        if not words:
+            return []
+        terms = " OR ".join('"'+w+'"' for w in words)
+        with self.connect() as db:
+            rows = db.execute("""
+              SELECT i.id,i.kind,i.title,p.part,p.body AS text
+              FROM passages AS p JOIN items AS i ON i.id=p.item
+              WHERE passages MATCH ? AND i.kind=?
+              ORDER BY bm25(passages,0,0,2,1),i.id,p.part LIMIT ?""",
+                              (terms, kind, limit))
+            return [dict(r) for r in rows]
+
+    def recall(self, query):
+        matches = self.search(query, "memory", 3)
+        ids = {r["id"] for r in matches}
+        with self.connect() as db:
+            recent = db.execute("""SELECT id,kind,title,1 AS part,body AS text
+                                   FROM items WHERE kind='memory' ORDER BY id DESC LIMIT 3""")
+            return (matches + [dict(r) for r in recent if r["id"] not in ids])[:3]

@@ -30,12 +30,23 @@ function message(role, text) {
     };
     row.append(copy);
   }
+  const remember = document.createElement('button');
+  remember.textContent = 'Save note';
+  remember.onclick = () => {
+    if (active) return;
+    $('title').value = '';
+    $('note').value = content.textContent.slice(0,500);
+    $('library').click();
+    if (content.textContent.length > 500) $('notice').textContent = 'First 500 characters copied. Edit before saving.';
+  };
+  row.append(remember);
   $('thread').append(row);
   main.scrollTop = main.scrollHeight;
   return content;
 }
 
 function busy(on) {
+  for (const key of ['memory','documents','tools','library']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -56,7 +67,8 @@ async function cancel(job) {
 async function stream(job, messages, reply) {
   const response = await post('/v1/chat/completions', {
     model: model.id, messages, temperature: Number($('temp').value), stream: true,
-    max_tokens: Math.min(512, model.context)
+    max_tokens: Math.min(512, model.context),
+    vidya: {memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked}
   });
   if (!response.ok) throw Error((await response.json()).error.message);
   const reader = job.reader = response.body.getReader();
@@ -77,6 +89,7 @@ async function stream(job, messages, reply) {
         job.id = part.id;
         if (job.stopped) void cancel(job);
       }
+      if (part.vidya_sources) showSources(reply, part.vidya_sources);
       const choice = part.choices[0];
       if (choice.finish_reason) job.reason = choice.finish_reason;
       if (choice.delta.content) {
@@ -145,3 +158,92 @@ fetch('/v1/models').then(r => r.json()).then(({data}) => {
   busy(false);
   $('input').focus();
 }).catch(() => $('status').textContent = 'Unable to connect to the local model.');
+
+function showSources(reply, sources) {
+  const detail = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Context supplied · '+sources.length;
+  detail.append(summary);
+  for (const source of sources) {
+    const heading = document.createElement('strong');
+    heading.textContent = source.label;
+    const excerpt = document.createElement('div');
+    excerpt.textContent = source.text;
+    detail.append(heading, excerpt);
+  }
+  reply.parentElement.append(detail);
+}
+async function libraryRequest(path, body) {
+  const response = await (body ? post(path, body) : fetch(path));
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error.message);
+  return data;
+}
+let savedItems = [];
+async function refreshLibrary() {
+  savedItems = (await libraryRequest('/library')).items;
+  $('items').replaceChildren();
+  if (!savedItems.length) $('items').textContent = 'No saved items yet.';
+  for (const item of savedItems) {
+    const row = document.createElement('section');
+    const title = document.createElement('strong');
+    title.textContent = item.title;
+    const description = document.createElement('p');
+    description.textContent = item.note ?? ('Document · '+item.size.toLocaleString()+' characters');
+    row.append(title, description);
+    if (item.kind === 'memory') {
+      const edit = document.createElement('button');
+      edit.textContent = 'Edit';
+      edit.onclick = () => {
+        $('title').value = item.title;
+        $('note').value = item.note;
+        $('note').focus();
+      };
+      row.append(edit);
+    }
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.onclick = async () => {
+      if (!confirm('Remove '+item.title+' from your library?')) return;
+      try {
+        await libraryRequest('/library/delete', {id:item.id});
+        await refreshLibrary();
+        $('notice').textContent = 'Removed from library. Existing chat replies are unchanged.';
+      } catch (err) { $('notice').textContent = err.message; }
+    };
+    row.append(remove);
+    $('items').append(row);
+  }
+}
+async function saveItem(kind, title, text) {
+  if (savedItems.some(item=>item.kind===kind && item.title===title.trim()) &&
+      !confirm('Replace the saved '+kind+' named '+title+'?')) return false;
+  await libraryRequest('/library/save', {kind,title,text});
+  await refreshLibrary();
+  $('notice').textContent = 'Saved locally.';
+  return true;
+}
+$('library').onclick = async () => {
+  $('shelf').showModal();
+  $('notice').textContent = '';
+  try { await refreshLibrary(); } catch (err) { $('notice').textContent = err.message; }
+};
+$('close').onclick = () => $('shelf').close();
+$('save').onclick = async () => {
+  try {
+    if (await saveItem('memory', $('title').value, $('note').value)) {
+      $('title').value = $('note').value = '';
+    }
+  } catch (err) { $('notice').textContent = err.message; }
+};
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  try {
+    if (!/\.(txt|md|markdown)$/i.test(file.name) || file.size > 4000000)
+      throw Error('Choose a UTF-8 text or Markdown file under 4 MB.');
+    const text = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
+    await saveItem('document',file.name,text);
+  } catch (err) { $('notice').textContent = err.message; }
+  finally { $('file').value = ''; }
+};

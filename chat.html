@@ -11,8 +11,20 @@
 <header>
 <div class="brand"><span>✳</span> Vidya</div>
 <div id="model">Connecting…</div>
+<button id="library">Library</button>
 <button id="clear">＋ New chat</button>
 </header>
+<dialog id="shelf" aria-labelledby="shelf-title">
+<div class="actions"><h2 id="shelf-title">My library</h2><button id="close">Close</button></div>
+<p>Notes and imported text stay on this computer until you remove them. Chat history stays in this tab.</p>
+<label>Note title <input id="title" maxlength="100" placeholder="Writing preferences"></label>
+<textarea id="note" rows="3" maxlength="500" placeholder="What should Vidya remember?" aria-label="Note text"></textarea>
+<button id="save">Save memory</button>
+<hr>
+<label>Import plain text or Markdown <input id="file" type="file" accept=".txt,.md,.markdown"></label>
+<p id="notice" role="status"></p>
+<div id="items"></div>
+</dialog>
 <main>
 <section id="intro">
 <div class="mark" aria-hidden="true">✳</div>
@@ -28,6 +40,12 @@
 </main>
 <footer>
 <form>
+<div class="options">
+<label><input type="checkbox" id="memory" checked>Memory</label>
+<label><input type="checkbox" id="documents" checked>Documents</label>
+<label><input type="checkbox" id="tools">Auto tools</label>
+<details><summary>Commands</summary>Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
+</div>
 <textarea id="input" aria-label="Message Vidya" rows="2" maxlength="16000" placeholder="Message Vidya…" disabled></textarea>
 <div class="actions"><label>Temperature <input type="range" min="0" max="1.5" step="0.1" value="0.7" id="temp"><output id="value">0.7</output></label>
 <button id="send" disabled>Send ↑</button></div>

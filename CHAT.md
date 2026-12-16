@@ -26,8 +26,8 @@ chunks. The browser retains partial text when stopped. New chat or reload
 clears the displayed conversation. Ctrl+C stops the server.
 
 The UI uses local HTML, CSS and JavaScript. No remote scripts, analytics,
-inference provider, account or API key are required. The application has no
-conversation database. Browser extensions, clipboard history and other
+inference provider, account or API key are required. Only notes and documents you explicitly save persist in the
+[local library](LIBRARY.md). Browser extensions, clipboard history and other
 software on your device remain outside its control. The loopback server
 has no authentication. Keep it private and do not expose it to a network.
 One generation runs at a time. Concurrent requests receive HTTP 429.
@@ -57,7 +57,7 @@ browser uses a separate POST /cancel with the stream ID. An optional system
 message can precede alternating user and assistant turns. Send full history
 ending in a user turn. Requests may contain up to 128 KiB of JSON.
 The server clips the response budget to available context and rejects a
-full prompt. It does not silently discard history. Tools, images, voice,
+full prompt. It does not silently discard history. Standard external tool schemas, images, voice,
 the Responses API and other optional OpenAI fields are unsupported.
 
 ## Runtime design and limits

@@ -3,12 +3,15 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import threading
 import time
 import uuid
 
 import torch
 from inference import Engine, prompt_ids
+from knowledge import Library
+from local_tools import enrich, options
 
 
 def request_args(body, engine):
@@ -68,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
             file, mime = assets[self.path]
             self.headers_for(200, mime)
             self.wfile.write(Path(__file__).with_name(file).read_bytes())
+        elif self.path == "/library":
+            self.reply({"items": self.server.library.items()})
         elif self.path == "/v1/models":
             self.reply(dict(object="list", data=[dict(id=engine.name, object="model",
                 owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context)]))
@@ -81,16 +86,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("Use application/json.", 415)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 131072:
-                return self.error("Request must be 1–131072 bytes.", 413)
+            cap = 6_100_000 if self.path == "/library/save" else 131072
+            if not 0 < length <= cap:
+                return self.error(f"Request must be 1–{cap} bytes.", 413)
             body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                return self.error("Expected JSON object.")
+            if self.path == "/library/save":
+                item = self.server.library.save(body.get("kind"), body.get("title"), body.get("text"))
+                return self.reply({"id": item})
+            if self.path == "/library/delete":
+                self.server.library.delete(body.get("id"))
+                return self.reply({})
             if self.path == "/cancel":
                 if isinstance(body, dict) and body.get("id") in self.server.active:
                     self.server.active[body["id"]].set()
                 return self.reply({})
             if self.path != "/v1/chat/completions":
                 return self.error("Unknown route", 404)
+            local = options(body.pop("vidya", {}))
             ids, limit, temp, stream = request_args(body, self.server.engine)
+        except sqlite3.Error:
+            return self.error("Local storage unavailable.", 500)
         except (TypeError, ValueError, RecursionError) as exc:
             return self.error(str(exc))
         if not self.server.lock.acquire(blocking=False):
@@ -98,14 +115,27 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-"+uuid.uuid4().hex
         event = self.server.active[cid] = threading.Event()
         meta = dict(id=cid, created=int(time.time()), model=self.server.engine.name)
-        def chunk(delta, finish=None):
-            obj = dict(meta, object="chat.completion.chunk",
+        evidence = []
+        def chunk(delta, finish=None, **extra):
+            obj = dict(meta, object="chat.completion.chunk", **extra,
                        choices=[dict(index=0, delta=delta, finish_reason=finish)])
             self.wfile.write(("data: "+json.dumps(obj)+"\n\n").encode())
         try:
             if stream:
                 self.headers_for(200, "text/event-stream")
                 chunk({"role": "assistant"})
+            question = body["messages"][-1]["content"].strip()
+            explicit = question.partition(" ")[0] in ("/calc", "/time", "/search")
+            if any(local.values()) or explicit:
+                ids, evidence = enrich(self.server.engine, self.server.library,
+                                       body["messages"], local, event)
+                if explicit and not evidence:
+                    raise ValueError("Too little context left for the tool result. Start a new chat.")
+                limit = min(limit, self.server.engine.cfg.context-len(ids))
+                if stream and evidence:
+                    chunk({}, vidya_sources=evidence)
+                if not stream and evidence:
+                    meta["vidya_sources"] = evidence
             text = ""
             for count, (piece, finish) in enumerate(
                     self.server.engine.generate(ids, limit, temp, event), 1):
@@ -124,6 +154,12 @@ class Handler(BaseHTTPRequestHandler):
                                   finish_reason=finish)],
                     usage=dict(prompt_tokens=len(ids), completion_tokens=count,
                                total_tokens=len(ids)+count)))
+        except ValueError as exc:
+            if stream:
+                payload = json.dumps({"error": {"message": str(exc)}})
+                self.wfile.write(("data: "+payload+"\n\n").encode())
+            else:
+                self.error(str(exc))
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
@@ -141,10 +177,13 @@ if __name__ == "__main__":
     p.add_argument("bundle", type=Path)
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--storage", type=Path, default=Path.home()/".local"/"share"/"vidya",
+                   help="Private library directory outside the checkout")
     args = p.parse_args()
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.library = Library(args.storage)
         server.engine, server.lock, server.active = engine, threading.Lock(), {}
         print(f"Vidya chat at http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()
