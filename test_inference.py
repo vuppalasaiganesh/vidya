@@ -1,0 +1,66 @@
+"""Deferred checks for the future machine. Build packed.cpp with make first."""
+from types import SimpleNamespace
+import unittest
+
+import torch
+from torch.nn import functional as F
+
+from chat import request_args
+from export import pack, unpack
+from inference import Engine, Kernel, Matrix, prompt_ids
+from model import Config, Vidya
+from test_workflows import ByteTokenizer
+
+
+class ChatChecks(unittest.TestCase):
+    def test_template(self):
+        tok = ByteTokenizer()
+        messages = [{"role": "user", "content": "Hi"}]
+        expected = [*b"user\nHi", 256, *b"assistant\n"]
+        self.assertEqual(prompt_ids(messages, tok), expected)
+        engine = SimpleNamespace(cfg=SimpleNamespace(context=len(expected)+2), tok=tok, name="vidya-pilot")
+        body = dict(messages=messages, model=engine.name, max_tokens=80)
+        self.assertEqual(request_args(body, engine)[1], 2)
+        with self.assertRaises(ValueError):
+            request_args(dict(body, stream="false"), engine)
+        with self.assertRaises(ValueError):
+            prompt_ids(messages+messages, tok)
+        with self.assertRaises(ValueError):
+            prompt_ids([dict(role="user", content="<eos>")], tok)
+
+    def test_native_and_cache(self):
+        kernel = Kernel(2)
+        self.addCleanup(kernel.pool.shutdown)
+        for mode in ("int4", "int8"):
+            original = torch.randn(17, 128)
+            weights = pack(original, mode)
+            dense = unpack(weights, mode, original.shape)
+            matrix = Matrix(weights, original.shape, mode, kernel)
+            x = torch.randn(128, 3).T
+            torch.testing.assert_close(matrix(x), F.linear(x, dense), atol=2e-5, rtol=2e-5)
+            ids = torch.tensor([2, 5, 2])
+            torch.testing.assert_close(matrix.embed(ids), dense[ids])
+            config = Config(vocab=256, width=64, hidden=128, layers=2, heads=4,
+                            kv_heads=2, context=16)
+            reference = Vidya(config).eval()
+            engine = Engine.__new__(Engine)
+            engine.cfg, engine.weights = config, {}
+            engine.cos, engine.sin = reference.cos, reference.sin
+            with torch.no_grad():
+                for name, w in reference.named_parameters():
+                    if w.ndim == 1:
+                        engine.weights[name] = w.detach()
+                    else:
+                        parts = pack(w, mode)
+                        engine.weights[name] = Matrix(parts, w.shape, mode, kernel)
+                        w.copy_(unpack(parts, mode, w.shape))
+                tokens = [1, 5, 9, 4, 3, 7]
+                expected = reference(torch.tensor([tokens]))[0]
+                cache = {}
+                for start, end in [(0, 3), (3, 5), (5, 6)]:
+                    actual = engine.forward(tokens[start:end], cache, start)
+                    torch.testing.assert_close(actual, expected[end-1], atol=2e-5, rtol=2e-5)
+
+
+if __name__ == "__main__":
+    unittest.main()

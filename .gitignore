@@ -26,3 +26,6 @@ metrics.jsonl
 exports/
 *.sft
 *.partial
+
+/packed.so
+/packed.dylib

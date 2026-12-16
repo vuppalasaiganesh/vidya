@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vidya · Local chat</title>
+<link rel="stylesheet" href="/chat.css">
+<script src="/chat.js" defer></script>
+</head>
+<body>
+<header>
+<div class="brand"><span>✳</span> Vidya</div>
+<div id="model">Connecting…</div>
+<button id="clear">＋ New chat</button>
+</header>
+<main>
+<section id="intro">
+<div class="mark" aria-hidden="true">✳</div>
+<h1>What’s on your mind?</h1>
+<p>Chat privately on this computer.</p>
+<div id="ideas">
+<button>Explain a concept simply</button>
+<button>Help me outline a project</button>
+<button>Review a piece of code</button>
+</div>
+</section>
+<section id="thread" aria-label="Conversation"></section>
+</main>
+<footer>
+<form>
+<textarea id="input" aria-label="Message Vidya" rows="2" maxlength="16000" placeholder="Message Vidya…" disabled></textarea>
+<div class="actions"><label>Temperature <input type="range" min="0" max="1.5" step="0.1" value="0.7" id="temp"><output id="value">0.7</output></label>
+<button id="send" disabled>Send ↑</button></div>
+</form>
+<p id="status" role="status">Messages stay in this tab. Reloading clears the conversation.</p>
+</footer>
+</body></html>

@@ -37,7 +37,11 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | dashboard.py | Read-only local training charts for selected runs |
 | finetune.py | Supervised instruction tuning with assistant-only targets |
 | export.py | FP16, INT8 and packed INT4 SafeTensors bundles and dense loader |
-| test_engine.py and test_workflows.py | Deferred CPU checks for the next development machine |
+| inference.py and packed.cpp | CPU INT4 and INT8 weight-only decoder with KV cache |
+| chat.py | Local streaming browser chat and text Chat Completions subset |
+| test_engine.py, test_workflows.py and test_inference.py | Deferred checks for the next development machine |
+
+See [local chat](CHAT.md) for build instructions, bundle requirements and API examples.
 
 See [monitoring, fine-tuning and export](WORKFLOWS.md) for the dialogue format,
 launch commands, checkpoint requirements and quantization limits.
@@ -67,7 +71,7 @@ and initialize the full network independently.
 - Build a licensed, filtered corpus with separate evaluation data. Validate the new engine on a small multi-GPU run before allocating an 8B cluster.
 - Budget about 16.1 GB for 8B BF16 weights alone. FP32 weights, gradients and two Adam moments take about 129 GB together before activations and work buffers. A possible starting point for profiling is four 80 GB GPUs with sharding. Capacity and training time depend on the implementation.
 - An illustrative 160 billion token run at approximately 6 × parameters × tokens costs about 7.7 × 10²¹ floating-point operations. At a sustained 100 TFLOP/s per GPU that is about 21,500 GPU-hours. These are planning assumptions, not minimums or measured results. See [scaling research](https://arxiv.org/abs/2203.15556).
-- After pretraining, evaluate and instruction-tune before building a personal chat API. Text generation, API serving, voice and vision are not implemented here.
+- Evaluate and instruction-tune before using the local chat server. Voice and vision are outside this text-only implementation.
 
 ## Storage
 

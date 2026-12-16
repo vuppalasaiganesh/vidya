@@ -1,0 +1,34 @@
+*{box-sizing:border-box}
+:root{font:16px system-ui;color:#203936;background:#faf9f5;--ink:#10584f;--line:#d9dfd8}
+body{margin:0;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+header,.actions,.brand,label{display:flex;align-items:center;gap:12px}
+header{padding:18px 4vw;border-bottom:1px solid var(--line)}
+.brand{font:600 28px Georgia;letter-spacing:-1px}
+.brand span,.mark{color:var(--ink)}
+#model{font:12px ui-monospace,monospace;color:var(--ink);background:#e6efe9;padding:7px 11px;border-radius:40px}
+button{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--line);padding:10px 15px;border-radius:14px;cursor:pointer}
+button:hover{background:#e7f0ea}button:disabled{opacity:.5;cursor:default}
+#clear{margin-left:auto;font-size:14px}
+main{overflow:auto;overscroll-behavior:contain}
+section,footer{width:min(94%,790px);margin:auto}
+#intro{text-align:center;padding:clamp(28px,11vh,145px) 0 20px}
+.mark{font-size:62px}
+h1{font:normal clamp(34px,5vw,58px)/1.15 Georgia;letter-spacing:-1.6px;margin:15px 0}
+p{color:#62746f}
+#ideas{margin-top:32px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;font-size:14px}
+#thread{padding:20px 0}
+article{padding:18px 12px;line-height:1.65;overflow-wrap:anywhere}
+article.user{margin:12px 0 12px auto;background:#e8eeea;width:fit-content;max-width:85%;padding:12px 20px;border-radius:22px 22px 4px}
+article strong{font:600 18px Georgia;color:var(--ink)}
+article div{white-space:pre-wrap}
+article button{font-size:12px;border:0;padding:5px 8px;margin:6px 0}
+footer{padding:10px 0 4px}
+form{border:1px solid #bccbc5;border-radius:24px;background:white;padding:16px;box-shadow:0 6px 30px #183d3210}
+form:focus-within{border-color:var(--ink)}
+textarea{resize:none;background:none;display:block;width:100%;font:inherit;line-height:1.5;color:inherit;border:0;outline:none}
+.actions{justify-content:space-between;margin-top:10px}
+label,#status{font-size:13px;color:#5c726b}
+input{accent-color:var(--ink);width:92px}
+#send{background:var(--ink);color:white;min-width:90px}
+#status{text-align:center;margin:10px 0;min-height:18px}
+@media(max-width:550px){header{flex-wrap:wrap;gap:7px}#model{order:3;width:100%;text-align:center}label{gap:4px;font-size:12px}input{width:60px}.brand{font-size:23px}#send{min-width:70px;padding:10px}}
