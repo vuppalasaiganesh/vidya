@@ -23,10 +23,10 @@ Open http://127.0.0.1:8766 in a browser on the same machine. Use Enter to
 send or Shift+Enter for a newline. Temperature zero chooses the highest
 scoring token. Stop requests cancellation between decoding steps or prompt
 chunks. The browser retains partial text when stopped. New chat or reload
-clears the displayed conversation. Ctrl+C stops the server.
+clears the display. History reopens saved chats in this browser. Ctrl+C stops the server.
 
 The UI uses local HTML, CSS and JavaScript. No remote scripts, analytics,
-inference provider, account or API key are required. Only notes and documents you explicitly save persist in the
+inference provider, account or API key are required. Notes and imported documents persist in the
 [local library](LIBRARY.md). Browser extensions, clipboard history and other
 software on your device remain outside its control. The loopback server
 has no authentication. Keep it private and do not expose it to a network.
@@ -66,7 +66,7 @@ the Responses API and other optional OpenAI fields are unsupported.
   projection, including the tied output head. INT4 uses low nibble first
   with offset eight. INT8 uses signed bytes. Dot products use FP32
   activations and accumulation, with one scale per group. These are
-  weight-only operations. There is no CUDA or Metal kernel.
+  weight-only operations. GPU execution uses PyTorch as described in [device options](DEVICES.md).
 - The Python wrapper validates dimensions, dispatches disjoint rows to
   native worker threads and decodes only selected input embedding rows.
   Model matrices remain packed. The existing export.load_bundle function

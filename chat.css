@@ -45,3 +45,5 @@ dialog textarea{margin:12px 0;outline-color:var(--ink);resize:vertical}
 dialog h2{font:26px Georgia;margin:0}dialog p{font-size:14px;white-space:pre-wrap}
 dialog hr,dialog section{border:0;border-top:1px solid var(--line);margin:16px 0;padding-top:12px;width:100%;overflow-wrap:anywhere}
 dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
+#filter{width:100%}#conversations section{padding-bottom:8px}
+@media(max-width:760px){header{flex-wrap:wrap;gap:5px}header button,#clear{padding:7px 9px;font-size:13px}#model{order:3;width:100%;text-align:center}.options{gap:7px}}

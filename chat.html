@@ -12,16 +12,23 @@
 <div class="brand"><span>✳</span> Vidya</div>
 <div id="model">Connecting…</div>
 <button id="library">Library</button>
+<button id="past">History</button>
 <button id="clear">＋ New chat</button>
 </header>
+<dialog id="archive" aria-labelledby="archive-title">
+<div class="actions"><h2 id="archive-title">Conversation history</h2><button id="dismiss">Close</button></div>
+<p>Saved on this browser only. Deleting a chat also removes its saved source excerpts.</p>
+<input type="search" id="filter" placeholder="Search conversations" aria-label="Search conversations">
+<p id="archiveStatus" role="status"></p><div id="conversations"></div>
+</dialog>
 <dialog id="shelf" aria-labelledby="shelf-title">
 <div class="actions"><h2 id="shelf-title">My library</h2><button id="close">Close</button></div>
-<p>Notes and imported text stay on this computer until you remove them. Chat history stays in this tab.</p>
+<p>Notes and imported text stay on this computer until you remove them. Saved conversations are stored separately in your browser.</p>
 <label>Note title <input id="title" maxlength="100" placeholder="Writing preferences"></label>
 <textarea id="note" rows="3" maxlength="500" placeholder="What should Vidya remember?" aria-label="Note text"></textarea>
 <button id="save">Save memory</button>
 <hr>
-<label>Import plain text or Markdown <input id="file" type="file" accept=".txt,.md,.markdown"></label>
+<label>Import text, Markdown or PDF <input id="file" type="file" accept=".txt,.md,.markdown,.pdf"></label>
 <p id="notice" role="status"></p>
 <div id="items"></div>
 </dialog>
@@ -41,6 +48,7 @@
 <footer>
 <form>
 <div class="options">
+<label><input type="checkbox" id="persist" checked>Save chat</label>
 <label><input type="checkbox" id="memory" checked>Memory</label>
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>
@@ -50,6 +58,6 @@
 <div class="actions"><label>Temperature <input type="range" min="0" max="1.5" step="0.1" value="0.7" id="temp"><output id="value">0.7</output></label>
 <button id="send" disabled>Send ↑</button></div>
 </form>
-<p id="status" role="status">Messages stay in this tab. Reloading clears the conversation.</p>
+<p id="status" role="status">Chats are saved in this browser. Open History to resume.</p>
 </footer>
 </body></html>

@@ -3,6 +3,7 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 import re
 import sqlite3
+from documents import combine, nearest
 
 
 def clean(value, maximum):
@@ -13,7 +14,8 @@ def clean(value, maximum):
 
 
 class Library:
-    def __init__(self, folder):
+    def __init__(self, folder, encoder=None):
+        self.encoder = encoder
         root = Path(folder).expanduser().resolve()
         if root.is_relative_to(Path(__file__).resolve().parent):
             raise ValueError("Choose a private storage directory outside the repository.")
@@ -26,9 +28,38 @@ class Library:
                   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
                   title TEXT NOT NULL, body TEXT NOT NULL,
                   UNIQUE(kind,title));
+                CREATE TABLE IF NOT EXISTS vectors(
+                  item INTEGER, part INTEGER, model TEXT, embedding BLOB,
+                  PRIMARY KEY(item,part));
+                CREATE TABLE IF NOT EXISTS pages(
+                  item INTEGER, part INTEGER, page INTEGER,
+                  PRIMARY KEY(item,part));
                 CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
                   item UNINDEXED, part UNINDEXED, title, body, tokenize='unicode61');
             """)
+
+    def reindex(self):
+        if self.encoder is None:
+            return
+        with self.connect() as db:
+            missing = db.execute("""SELECT p.item,p.part,p.body FROM passages p JOIN items i
+               ON i.id=p.item LEFT JOIN vectors v ON v.item=p.item AND v.part=p.part
+               WHERE i.kind='document' AND (v.model IS NULL OR v.model!=?)""",
+               (self.encoder.fingerprint,)).fetchall()
+            for row in missing:
+                self.index(db, row["item"], row["part"], row["body"])
+
+    def index(self, db, item, part, text):
+        if self.encoder is not None:
+            vector = self.encoder.vector(text)
+            db.execute("INSERT OR REPLACE INTO vectors VALUES(?,?,?,?)",
+                       (item, part, self.encoder.fingerprint, vector.tobytes()))
+
+    @staticmethod
+    def clear(db, item):
+        db.execute("DELETE FROM vectors WHERE item=?", (item,))
+        db.execute("DELETE FROM pages WHERE item=?", (item,))
+        db.execute("DELETE FROM passages WHERE item=?", (item,))
 
     @contextmanager
     def connect(self):
@@ -36,7 +67,7 @@ class Library:
             db.row_factory = sqlite3.Row
             yield db
 
-    def save(self, kind, title, text):
+    def save(self, kind, title, text, pages=None):
         if kind not in ("memory", "document"):
             raise ValueError("Choose memory or document.")
         title = clean(title, 100)
@@ -47,19 +78,27 @@ class Library:
                        (kind, title, text))
             item = db.execute("SELECT id FROM items WHERE kind=? AND title=?",
                               (kind, title)).fetchone()[0]
-            db.execute("DELETE FROM passages WHERE item=?", (item,))
-            for i, start in enumerate(range(0, len(text), 600), 1):
-                db.execute("INSERT INTO passages VALUES(?,?,?,?)",
-                           (item, i, title, text[start:start+720]))
-                if start+720 >= len(text):
-                    break
+            self.clear(db, item)
+            part = 0
+            for number, body in pages or [(None, text)]:
+                for start in range(0, len(body), 600):
+                    chunk = body[start:start+720]
+                    if chunk.strip():
+                        part += 1
+                        db.execute("INSERT INTO passages VALUES(?,?,?,?)", (item, part, title, chunk))
+                        if number is not None:
+                            db.execute("INSERT INTO pages VALUES(?,?,?)", (item, part, number))
+                        if kind == "document":
+                            self.index(db, item, part, chunk)
+                    if start+720 >= len(body):
+                        break
         return item
 
     def delete(self, item):
         if type(item) is not int or not 0 < item < 2**63:
             raise ValueError("Invalid item ID.")
         with self.connect() as db:
-            db.execute("DELETE FROM passages WHERE item=?", (item,))
+            self.clear(db, item)
             db.execute("DELETE FROM items WHERE id=?", (item,))
 
     def items(self):
@@ -74,7 +113,7 @@ class Library:
                                    if len(w) <= 64 and w not in
                                    {"the","a","an","what","are","is","in","of","and","my",
                                     "to","how","for","do","does","i","on","it","about"}))[:24]
-        if not words:
+        if not query.strip():
             return []
         terms = " OR ".join('"'+w+'"' for w in words)
         with self.connect() as db:
@@ -83,8 +122,18 @@ class Library:
               FROM passages AS p JOIN items AS i ON i.id=p.item
               WHERE passages MATCH ? AND i.kind=?
               ORDER BY bm25(passages,0,0,2,1),i.id,p.part LIMIT ?""",
-                              (terms, kind, limit))
-            return [dict(r) for r in rows]
+                              (terms, kind, limit*2)) if words else []
+            lexical = [dict(r) for r in rows]
+            vectors = []
+            if kind == "document" and self.encoder is not None:
+                vectors = nearest(db, self.encoder, query, limit*2)
+            results = combine(lexical, vectors, limit)
+            for row in results:
+                page = db.execute("SELECT page FROM pages WHERE item=? AND part=?",
+                                  (row["id"], row["part"])).fetchone()
+                if page:
+                    row["page"] = page[0]
+            return results
 
     def recall(self, query):
         matches = self.search(query, "memory", 3)

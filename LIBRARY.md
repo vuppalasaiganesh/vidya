@@ -32,7 +32,7 @@ the active database. This does not securely erase disk remnants or backups.
 
 ## Ask about a document
 
-Import a UTF-8 .txt, .md or .markdown file in Library. The browser accepts up
+Import a text PDF or UTF-8 .txt, .md or .markdown file in Library. The browser accepts up
 to 4 MB and the server accepts up to one million characters per document.
 Importing the same filename again replaces its text and index after browser
 confirmation. Documents are copied once. Changes to the original require
@@ -41,8 +41,8 @@ another import.
 With Documents enabled, Vidya searches the latest question using SQLite
 FTS5 and BM25. Each passage covers up to 720 characters with 120 characters
 of overlap. Up to four matches compete for the prompt budget. This is lexical
-RAG. Try exact topic terms for better matches. There is no embedding download,
-external search or PDF parser. The system reserves up to 128 tokens for the
+RAG. Try exact topic terms for better matches. Optional [hybrid search](DEVICES.md) uses Vidya embeddings locally without an
+external service. PDF citations include page numbers. The system reserves up to 128 tokens for the
 answer and omits references that do not fit. Short pilot contexts may fit
 very little evidence. Expand Context supplied to inspect the actual excerpts.
 The generated response can still misquote or ignore them. Verify important

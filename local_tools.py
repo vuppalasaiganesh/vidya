@@ -113,7 +113,7 @@ def fit(engine, messages, rows):
     for row in rows:
         label = f"[{len(accepted)+1}] {row['title']}"
         if row["kind"] == "document":
-            label += f" (part {row['part']})"
+            label += f" (page {row['page']}, part {row['part']})" if "page" in row else f" (part {row['part']})"
         for size in (720, 320, 140, 60):
             if row["kind"] != "document" and len(row["text"]) > size:
                 break

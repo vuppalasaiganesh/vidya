@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const main = document.querySelector('main');
 const form = document.querySelector('form');
-const hint = 'Messages stay in this tab. Reloading clears the conversation.';
+const hint = 'Chats are saved in this browser. Open History to resume.';
 let historyRows = [], model, active = null;
 
 function message(role, text) {
@@ -46,7 +46,7 @@ function message(role, text) {
 }
 
 function busy(on) {
-  for (const key of ['memory','documents','tools','library']) $(key).disabled = on;
+  for (const key of ['memory','documents','tools','library','past','persist']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -66,7 +66,7 @@ async function cancel(job) {
 
 async function stream(job, messages, reply) {
   const response = await post('/v1/chat/completions', {
-    model: model.id, messages, temperature: Number($('temp').value), stream: true,
+    model: model.id, messages:messages.map(({role,content})=>({role,content})), temperature: Number($('temp').value), stream: true,
     max_tokens: Math.min(512, model.context),
     vidya: {memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked}
   });
@@ -89,7 +89,7 @@ async function stream(job, messages, reply) {
         job.id = part.id;
         if (job.stopped) void cancel(job);
       }
-      if (part.vidya_sources) showSources(reply, part.vidya_sources);
+      if (part.vidya_sources) { job.sources = part.vidya_sources; showSources(reply, job.sources); }
       const choice = part.choices[0];
       if (choice.finish_reason) job.reason = choice.finish_reason;
       if (choice.delta.content) {
@@ -116,9 +116,13 @@ form.onsubmit = async event => {
   try {
     await stream(job,messages,reply);
     if (!reply.textContent.trim()) throw Error(job.stopped ? 'Stopped.' : 'No text returned. Try another prompt.');
-    historyRows = [...messages, {role:'assistant', content:reply.textContent}];
+    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
-      job.reason === 'length' ? 'Reply reached the token limit.' : hint;
+      job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
+    if ($('persist').checked) {
+      try { await saveChat(); }
+      catch { $('status').textContent = 'Browser storage unavailable. This exchange was not saved.'; }
+    }
   } catch (err) {
     question.parentElement.remove();
     reply.parentElement.remove();
@@ -139,11 +143,12 @@ $('input').onkeydown = e => {
 };
 $('temp').oninput = () => $('value').textContent = $('temp').value;
 $('clear').onclick = () => {
+  currentChat = null;
   historyRows = [];
   $('thread').replaceChildren();
   $('intro').hidden = false;
   $('input').value = '';
-  $('status').textContent = hint;
+  $('status').textContent = historyHint();
   $('input').focus();
 };
 for (const button of document.querySelectorAll('#ideas button')) {
@@ -154,7 +159,7 @@ for (const button of document.querySelectorAll('#ideas button')) {
 }
 fetch('/v1/models').then(r => r.json()).then(({data}) => {
   model = data[0];
-  $('model').textContent = model.id+' · '+model.precision.toUpperCase()+' · CPU';
+  $('model').textContent = model.id+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
   busy(false);
   $('input').focus();
 }).catch(() => $('status').textContent = 'Unable to connect to the local model.');
@@ -215,10 +220,10 @@ async function refreshLibrary() {
     $('items').append(row);
   }
 }
-async function saveItem(kind, title, text) {
+async function saveItem(kind, title, text, pdf) {
   if (savedItems.some(item=>item.kind===kind && item.title===title.trim()) &&
       !confirm('Replace the saved '+kind+' named '+title+'?')) return false;
-  await libraryRequest('/library/save', {kind,title,text});
+  await libraryRequest('/library/save', {kind,title,text,pdf});
   await refreshLibrary();
   $('notice').textContent = 'Saved locally.';
   return true;
@@ -240,10 +245,109 @@ $('file').onchange = async () => {
   const file = $('file').files[0];
   if (!file) return;
   try {
-    if (!/\.(txt|md|markdown)$/i.test(file.name) || file.size > 4000000)
-      throw Error('Choose a UTF-8 text or Markdown file under 4 MB.');
+    if (!/\.(txt|md|markdown|pdf)$/i.test(file.name) || file.size > 4000000)
+      throw Error('Choose a PDF, text or Markdown file up to 4 MB.');
+    $('notice').textContent = 'Indexing locally…';
+    if (/\.pdf$/i.test(file.name)) {
+      const pdf = await new Promise((resolve,reject)=>{
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      if (!await saveItem('document',file.name,undefined,pdf)) $('notice').textContent = '';
+      return;
+    }
     const text = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
-    await saveItem('document',file.name,text);
+    if (!await saveItem('document',file.name,text)) $('notice').textContent = '';
   } catch (err) { $('notice').textContent = err.message; }
   finally { $('file').value = ''; }
+};
+
+let currentChat = null, archiveRows = [];
+const historyHint = () => $('persist').checked ? hint : 'Temporary chat. New messages will not be saved.';
+$('persist').onchange = () => {
+  if (historyRows.length && $('persist').checked && !confirm('Save this whole conversation with the next reply?')) {
+    $('persist').checked = false;
+  }
+  $('status').textContent = historyHint();
+};
+
+function storage(mode, operation) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('vidya-local', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('chats', {keyPath:'id'});
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction('chats',mode);
+        const req = operation(tx.objectStore('chats'));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onabort = () => reject(tx.error);
+      } catch (error) { reject(error); }
+      finally { db.close(); }
+    };
+  });
+}
+async function saveChat() {
+  const id = currentChat || crypto.randomUUID();
+  const record = {id, model:model.id, rows:historyRows, updated:Date.now()};
+  await storage('readwrite',store=>store.put(record));
+  currentChat = id;
+}
+
+function displayArchive() {
+  const key = $('filter').value.trim().toLowerCase();
+  $('conversations').replaceChildren();
+  const matches = archiveRows.filter(entry=>entry.rows.some(row=>row.content.toLowerCase().includes(key)));
+  $('archiveStatus').textContent = matches.length ? '' : 'No conversations found.';
+  for (const entry of matches) {
+    const row = document.createElement('section');
+    const title = document.createElement('strong');
+    title.textContent = entry.rows[0].content.slice(0,90);
+    const details = document.createElement('p');
+    details.textContent = entry.model+' · '+new Date(entry.updated).toLocaleString();
+    const resume = document.createElement('button');
+    resume.textContent = 'Resume';
+    resume.onclick = () => {
+      if (!$('persist').checked && historyRows.length && !confirm('Leave this temporary conversation?')) return;
+      $('clear').click();
+      currentChat = entry.id;
+      historyRows = entry.rows;
+      for (const turn of historyRows) {
+        const content = message(turn.role,turn.content);
+        if (turn.sources) showSources(content,turn.sources);
+      }
+      $('archive').close();
+      main.scrollTop = main.scrollHeight;
+      $('input').focus();
+    };
+    const remove = document.createElement('button');
+    remove.textContent = 'Delete';
+    remove.onclick = async () => {
+      if (!confirm('Delete this saved conversation?')) return;
+      try {
+        await storage('readwrite',store=>store.delete(entry.id));
+        if (entry.id===currentChat) $('clear').click();
+        archiveRows = archiveRows.filter(r=>r.id!==entry.id);
+        displayArchive();
+      } catch { $('archiveStatus').textContent = 'Could not delete conversation.'; }
+    };
+    row.append(title,details,resume,remove);
+    $('conversations').append(row);
+  }
+}
+$('dismiss').onclick = () => $('archive').close();
+$('filter').oninput = displayArchive;
+$('past').onclick = async () => {
+  $('archive').showModal();
+  $('filter').value = '';
+  $('conversations').replaceChildren();
+  $('archiveStatus').textContent = 'Loading…';
+  try {
+    archiveRows = await storage('readonly',store=>store.getAll());
+    archiveRows.sort((a,b)=>b.updated-a.updated);
+    displayArchive();
+  } catch { $('archiveStatus').textContent = 'Browser history is unavailable.'; }
 };

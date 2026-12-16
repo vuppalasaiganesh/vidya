@@ -1,6 +1,7 @@
-"""Vidya single-sequence CPU decoder. Model weights stay in export format."""
+"""Vidya single-sequence decoder for CPU, Apple Metal and NVIDIA CUDA."""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hashlib
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from torch.nn import functional as F
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
 
+from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
 from model import Vidya, rotate
 
@@ -94,7 +96,7 @@ def prompt_ids(messages, tok):
 
 
 class Engine:
-    def __init__(self, root, threads=4):
+    def __init__(self, root, threads=4, device="cpu", dense=False):
         root = Path(root)
         info = json.loads((root / "bundle.json").read_text())
         self.profile, self.mode = info["profile"], info["precision"]
@@ -111,7 +113,12 @@ class Engine:
         self.eos = self.tok.token_to_id("<eos>")
         if self.tok.get_vocab_size() != c.vocab or self.eos is None:
             raise ValueError("Unexpected vocabulary")
-        self.kernel = Kernel(threads)
+        self.device = select_device(device)
+        self.fingerprint = hashlib.sha256((root / "bundle.json").read_bytes()).hexdigest()
+        gpu = self.device.type != "cpu"
+        if dense and not gpu:
+            raise ValueError("Expanded GPU weights require CUDA or MPS.")
+        self.kernel = None if gpu else Kernel(threads)
         with torch.device("meta"):
             shapes = Vidya(c).state_dict()
         self.weights = {}
@@ -125,26 +132,27 @@ class Engine:
                 raise ValueError(f"Invalid bundle file for {key}")
             parts = load_file(str(file), device="cpu")
             if spec.ndim == 2:
-                self.weights[key] = Matrix(parts, spec.shape, self.mode, self.kernel)
+                matrix = Matrix(parts, spec.shape, self.mode, self.kernel)
+                self.weights[key] = AcceleratorMatrix(matrix, self.device, dense) if gpu else matrix
             else:
                 weight = parts["weight"]
                 if weight.shape != spec.shape or weight.dtype != torch.float32:
                     raise ValueError("Invalid norm weight")
-                self.weights[key] = weight
+                self.weights[key] = weight.to(self.device, dtype=torch.float16 if gpu else torch.float32)
         h = c.width//c.heads
         angles = torch.outer(torch.arange(c.context).float(),
                              10000 ** (-torch.arange(0, h, 2).float()/h))
-        self.cos, self.sin = angles.cos(), angles.sin()
+        self.cos, self.sin = angles.cos().to(self.device), angles.sin().to(self.device)
 
     @torch.inference_mode()
-    def forward(self, ids, cache, start):
+    def forward(self, ids, cache, start, features=False):
         c, w = self.cfg, self.weights
         end = start + len(ids)
         if start < 0 or not ids or end > c.context:
             raise ValueError("Invalid cache position")
         h = c.width//c.heads
-        x = w["tokens.weight"].embed(torch.tensor(ids, dtype=torch.long))
-        cos, sin = self.cos[start:end], self.sin[start:end]
+        x = w["tokens.weight"].embed(torch.tensor(ids, dtype=torch.long, device=self.cos.device))
+        cos, sin = self.cos[start:end].to(x.dtype), self.sin[start:end].to(x.dtype)
         def norm(x, name):
             return F.rms_norm(x, (c.width,), w[name], 1e-5)
         for i in range(c.layers):
@@ -153,21 +161,33 @@ class Engine:
             q, k, v = [part.view(len(ids), -1, h).transpose(0, 1)
                        for part in qkv.split([c.width, c.kv_heads*h, c.kv_heads*h], -1)]
             if i not in cache:
-                cache[i] = torch.empty(2, c.kv_heads, c.context, h)
+                cache[i] = x.new_empty((2, c.kv_heads, c.context, h))
             keys, values = cache[i].unbind(0)
             keys[:, start:end] = rotate(k, cos, sin)
             values[:, start:end] = v
             repeat = c.heads//c.kv_heads
             mask = None
             if len(ids) > 1:
-                mask = torch.arange(end)[None, :] <= torch.arange(start, end)[:, None]
+                mask = torch.arange(end, device=x.device)[None, :] <= torch.arange(start, end, device=x.device)[:, None]
             attn = F.scaled_dot_product_attention(
                 rotate(q, cos, sin), keys[:, :end].repeat_interleave(repeat, 0),
                 values[:, :end].repeat_interleave(repeat, 0), attn_mask=mask)
             x = x + w[p+"out.weight"](attn.transpose(0, 1).reshape(len(ids), c.width))
             gate, up = w[p+"up.weight"](norm(x, p+"norm2.weight")).chunk(2, dim=-1)
             x = x + w[p+"down.weight"](F.silu(gate)*up)
-        return w["tokens.weight"](norm(x[-1:], "norm.weight"))[0]
+            if features and i+1 == max(1, 3*c.layers//4):
+                return F.normalize(x.float(), dim=-1).sum(0)
+        return w["tokens.weight"](norm(x[-1:], "norm.weight"))[0].float()
+
+    @torch.inference_mode()
+    def vector(self, text):
+        ids = self.tok.encode(text).ids[:min(384, self.cfg.context)]
+        if not ids:
+            raise ValueError("Cannot embed empty text")
+        cache = {}
+        total = sum(self.forward(ids[i:i+32], cache, i, features=True)
+                    for i in range(0, len(ids), 32))
+        return F.normalize(total, dim=0).cpu().numpy().astype("<f4")
 
     def generate(self, ids, maximum, temperature, cancelled):
         cache, output, emitted = {}, [], ""

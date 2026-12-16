@@ -37,11 +37,13 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | dashboard.py | Read-only local training charts for selected runs |
 | finetune.py | Supervised instruction tuning with assistant-only targets |
 | export.py | FP16, INT8 and packed INT4 SafeTensors bundles and dense loader |
-| inference.py and packed.cpp | CPU INT4 and INT8 weight-only decoder with KV cache |
+| inference.py and packed.cpp | CPU, Metal and CUDA inference with KV cache |
 | chat.py | Local streaming browser chat and text Chat Completions subset |
-| knowledge.py | Persistent notes, overlapping document chunks and SQLite FTS5 ranking |
+| knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
+
+See [GPU settings, semantic search and saved conversations](DEVICES.md) for the new local workflows.
 
 See [the personal library and tools guide](LIBRARY.md) for memory, retrieval and tool controls.
 

@@ -1,4 +1,4 @@
-"""Loopback-only Vidya chat server. One CPU generation at a time."""
+"""Loopback-only Vidya chat server. One generation at a time."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,6 +10,7 @@ import uuid
 
 import torch
 from inference import Engine, prompt_ids
+from documents import pdf_pages
 from knowledge import Library
 from local_tools import enrich, options
 
@@ -75,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"items": self.server.library.items()})
         elif self.path == "/v1/models":
             self.reply(dict(object="list", data=[dict(id=engine.name, object="model",
-                owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context)]))
+                owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context,
+                device=engine.device.type, semantic=self.server.library.encoder is not None)]))
         else:
             self.error("Unknown route", 404)
 
@@ -93,7 +95,16 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 return self.error("Expected JSON object.")
             if self.path == "/library/save":
-                item = self.server.library.save(body.get("kind"), body.get("title"), body.get("text"))
+                if not self.server.lock.acquire(blocking=False):
+                    return self.error("Wait for the active generation or import to finish.", 429)
+                try:
+                    pages = pdf_pages(body["pdf"]) if "pdf" in body else None
+                    if pages and body.get("kind") != "document":
+                        return self.error("PDFs must be documents.")
+                    text = "\n".join(part for _, part in pages) if pages else body.get("text")
+                    item = self.server.library.save(body.get("kind"), body.get("title"), text, pages)
+                finally:
+                    self.server.lock.release()
                 return self.reply({"id": item})
             if self.path == "/library/delete":
                 self.server.library.delete(body.get("id"))
@@ -179,11 +190,15 @@ if __name__ == "__main__":
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--storage", type=Path, default=Path.home()/".local"/"share"/"vidya",
                    help="Private library directory outside the checkout")
+    p.add_argument("--device", choices=["auto","cpu","mps","cuda"], default="auto")
+    p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
+    p.add_argument("--semantic", action="store_true", help="Index documents with local Vidya vectors")
     args = p.parse_args()
     torch.set_num_threads(1)
-    engine = Engine(args.bundle, args.threads)
+    engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.library = Library(args.storage)
+        server.library = Library(args.storage, engine if args.semantic else None)
+        server.library.reindex()
         server.engine, server.lock, server.active = engine, threading.Lock(), {}
         print(f"Vidya chat at http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()
