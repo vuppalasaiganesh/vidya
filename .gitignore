@@ -16,3 +16,10 @@ tokenizer.json
 data/
 runs/
 .ipynb_checkpoints/
+*.distcp
+.metadata
+*.sqlite*
+*.u16
+*.partial/
+manifest.json
+metrics.jsonl

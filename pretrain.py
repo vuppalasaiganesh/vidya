@@ -1,0 +1,109 @@
+"""Deterministic next-token pretraining with a global sample cursor."""
+import argparse
+from dataclasses import asdict
+import math
+from pathlib import Path
+import time
+
+import torch
+from torch.nn import functional as F
+
+from corpus import sample
+from evaluate import evaluate
+from runtime import common, session, save, read_metadata, restore
+
+
+def rate(step, plan):
+    warm, total = plan["warmup"], plan["steps"]
+    if step <= warm:
+        return plan["lr"] * step / warm
+    phase = (step - warm) / (total - warm)
+    return plan["lr"] * (0.55 + 0.45*math.cos(math.pi*phase))
+
+
+def train(args, rt, data):
+    plan = {key: getattr(args, key) for key in
+            ("seed", "steps", "warmup", "lr", "batch", "accumulate")}
+    plan["world"] = rt.world
+    batch = args.batch * rt.world
+    per_step = batch * args.accumulate
+    n = data.windows("train")
+    if n < per_step:
+        raise ValueError("Supply at least one global batch of training windows")
+    start = 0
+    if args.resume:
+        previous = read_metadata(args.resume, data)
+        if previous["plan"] != plan:
+            raise ValueError("Resume with the same schedule, seed, world and batch settings")
+        start = previous["step"]
+        if previous["cursor"] != start * per_step:
+            raise ValueError("Invalid checkpoint sample cursor")
+    if not rt.rank:
+        args.run.mkdir(parents=True, exist_ok=False)
+    rt.barrier()
+    log = args.run / "metrics.jsonl"
+    rt.emit(dict(plan=plan, dataset=data.id, start=start, profile=data.name,
+                 torch_version=torch.__version__, tokens_per_step=per_step*data.cfg.context), log)
+    net = rt.build(data, args.seed)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, betas=(0.9, 0.95),
+                            weight_decay=0.1, foreach=False)
+    if args.resume:
+        restore(args.resume, net, opt)
+    for step in range(start+1, args.steps+1):
+        tick = time.monotonic()
+        net.train()
+        opt.zero_grad(set_to_none=True)
+        lr = rate(step, plan)
+        for group in opt.param_groups:
+            group["lr"] = lr
+        value = torch.zeros((), device=rt.device)
+        for micro in range(args.accumulate):
+            offset = (step-1)*per_step + micro*batch + rt.rank*args.batch
+            indices = [sample(offset+i, n, args.seed) for i in range(args.batch)]
+            x, y = data.batch("train", indices, rt.device)
+            with rt.precision():
+                logits = net(x)
+                loss = F.cross_entropy(logits.flatten(0, 1), y.reshape(-1))
+            (loss / args.accumulate).backward()
+            value += loss.detach() / args.accumulate
+            del logits, loss
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, foreach=False)
+        if hasattr(norm, "full_tensor"):
+            norm = norm.full_tensor()
+        if not torch.isfinite(norm).item():
+            raise FloatingPointError(f"Non-finite gradient at {step}")
+        opt.step()
+        mean = rt.sum(value).item()/rt.world
+        tokens = per_step * data.cfg.context
+        rt.emit(dict(step=step, loss=mean, grad_norm=norm.item(), lr=lr,
+                     tokens_seen=step*tokens, tokens_s=tokens/(time.monotonic()-tick)), log)
+        if step % args.save_every == 0 or step == args.steps:
+            save(rt, args.run, net, opt, dict(config=asdict(data.cfg), dataset=data.id,
+                 step=step, cursor=step*per_step, plan=plan))
+        if step % args.eval_every == 0 or step == args.steps:
+            metrics = evaluate(rt, net, data, "validation", args.eval_windows)
+            rt.emit(dict(metrics, step=step), log)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    common(p)
+    p.add_argument("--run", required=True, type=Path, help="New directory, even on resume")
+    p.add_argument("--resume", type=Path)
+    for name, default in dict(steps=500, batch=1, accumulate=4, warmup=25,
+                              save_every=100, eval_every=100, eval_windows=32).items():
+        p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args()
+    if min(args.steps, args.batch, args.accumulate, args.save_every, args.eval_every,
+           args.eval_windows) < 1 or not 0 <= args.warmup < args.steps:
+        p.error("Use positive counts and 0 <= warmup < steps")
+    if not 0 < args.lr < 1:
+        p.error("Use a learning rate between 0 and 1")
+    with session(args) as (rt, data):
+        train(args, rt, data)
+
+
+if __name__ == "__main__":
+    main()

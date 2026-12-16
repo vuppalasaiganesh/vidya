@@ -23,7 +23,23 @@ the parameter count is d × (v + 1 + L × (2d + 2k + 3h + 2)).
 The counts above are design calculations. Running model.py later compares
 them against PyTorch metadata without allocating full weights.
 
-## First cloud experiment, when ready
+## Training and evaluation
+
+Start with the [distributed workflow](ENGINE.md) for new work. It covers dataset
+preparation, multi-GPU pretraining, recovery and held-out evaluation. The 8B
+profile requires a distributed CUDA launch. No cluster or data is bundled.
+
+| Entry point | Purpose |
+|---|---|
+| prepare.py | Deduplicate and split documents, learn BPE and pack token shards |
+| pretrain.py | Single-process pilot or sharded multi-GPU training |
+| evaluate.py | Score held-out next-token predictions from a saved checkpoint |
+| test_engine.py | Deferred CPU checks for the next development machine |
+
+## Original standalone Colab pilot
+
+The notebook below uses train.py and a separate corpus and checkpoint format.
+It does not launch the distributed engine.
 
 1. Use a hosted [Colab](https://colab.research.google.com/) GPU runtime. In File → Open notebook → GitHub, enable private repositories and select colab.ipynb in vuppalasaiganesh/vidya. Keep a copy in Drive. No local clone is needed.
 2. Prepare a deduplicated UTF-8 corpus you have permission to use in My Drive/Vidya/pilot-01/corpus.txt. Use 100 KB–50 MB and at least 100 documents, one per line. Reserve the last 5% for validation. Avoid private or sensitive text. Allow about 1 GB of free Drive storage for pilot checkpoints and temporary writes.
@@ -42,7 +58,7 @@ resumed into the full architecture. Train a fresh 65,536-token tokenizer
 and initialize the full network independently.
 
 - Validate causal masking, loss reduction, checkpoint recovery, and token throughput on the pilot. Record package versions, data provenance and the commit hash.
-- Build a licensed, filtered corpus with separate evaluation data. Add streaming shards, distributed sampling, sharded optimizer and model state, restartable distributed checkpoints, and multi-GPU validation. The current trainer is single-GPU and pilot-only.
+- Build a licensed, filtered corpus with separate evaluation data. Validate the new engine on a small multi-GPU run before allocating an 8B cluster.
 - Budget about 16.1 GB for 8B BF16 weights alone. FP32 weights, gradients and two Adam moments take about 129 GB together before activations and work buffers. A possible starting point for profiling is four 80 GB GPUs with sharding. Capacity and training time depend on the implementation.
 - An illustrative 160 billion token run at approximately 6 × parameters × tokens costs about 7.7 × 10²¹ floating-point operations. At a sustained 100 TFLOP/s per GPU that is about 21,500 GPU-hours. These are planning assumptions, not minimums or measured results. See [scaling research](https://arxiv.org/abs/2203.15556).
 - After pretraining, evaluate and instruction-tune before building a personal chat API. Text generation, API serving, voice and vision are not implemented here.

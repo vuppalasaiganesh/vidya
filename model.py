@@ -68,14 +68,24 @@ class Vidya(nn.Module):
         self.tokens = nn.Embedding(c.vocab, c.width)
         self.blocks = nn.ModuleList(Block(c) for _ in range(c.layers))
         self.norm = nn.RMSNorm(c.width, eps=1e-5)
+        self.register_buffer("cos", None, persistent=False)
+        self.register_buffer("sin", None, persistent=False)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        # Also rebuild nonpersistent RoPE buffers after FSDP meta materialization.
+        c = self.c
         for p in self.parameters():
             if p.ndim == 2:
                 nn.init.normal_(p, std=0.02)
+            else:
+                nn.init.ones_(p)
         h = c.width // c.heads
-        freq = 10000 ** (-torch.arange(0, h, 2).float() / h)
-        angles = torch.outer(torch.arange(c.context).float(), freq)
-        self.register_buffer("cos", angles.cos(), persistent=False)
-        self.register_buffer("sin", angles.sin(), persistent=False)
+        device = self.tokens.weight.device
+        freq = 10000 ** (-torch.arange(0, h, 2, device=device).float() / h)
+        angles = torch.outer(torch.arange(c.context, device=device).float(), freq)
+        self.cos = angles.cos()
+        self.sin = angles.sin()
 
     def forward(self, ids):
         t = ids.shape[1]
