@@ -1,65 +1,54 @@
-# Vidya
+# Vidya · from-scratch language model
 
-A personal text assistant served on your own computer. Vidya configures
-[Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) (8.2 billion parameters, Apache 2.0)
-with a system prompt and short context. No weights were trained for this project.
-The [Ollama package](https://ollama.com/library/qwen3:8b) is about 5.2 GB at Q4_K_M.
-GitHub stores only the code and configuration.
+Development only. No training, benchmarks, or inference tests have run on this version.
+The previous Ollama integration remains in Git history only. This branch contains
+no pretrained weights, downloaded tokenizer, teacher model or hosted inference API.
 
-## Run on a Mac
+## Architecture
 
-Use Python 3.10+ and a recent Ollama with OLLAMA_NO_CLOUD support.
-Check with `ollama serve --help`. Allow 8 GiB free on the destination drive
-for setup. Plan for 16 GB unified memory for comfortable use. On 8 GB,
-close large apps first. Loading may fail or cause heavy swapping even with
-one request at a time and 2,048 tokens shared between prompt and output.
-External storage helps disk capacity only.
+| Setting | Pilot | Vidya 8B |
+|---|---:|---:|
+| Trainable parameters | 26,223,104 | 8,053,329,920 |
+| Layers | 8 | 32 |
+| Model width | 512 | 4,096 |
+| Attention heads / key-value heads | 8 / 2 | 32 / 8 |
+| Feed-forward width | 1,536 | 16,384 |
+| Vocabulary capacity | 4,096 | 65,536 |
+| Context tokens | 256 | 2,048 |
 
-From this repository, replace MySSD with your mounted external drive's name.
-The directory must exist outside the checkout. This first run needs internet
-and downloads the base model if absent.
+[model.py](model.py) defines a causal Transformer with rotary positions, grouped
+query attention, RMSNorm, SwiGLU, and shared input/output embeddings.
+For width d, key/value width k, hidden width h, vocabulary v and L layers,
+the parameter count is d × (v + 1 + L × (2d + 2k + 3h + 2)).
+The counts above are design calculations. Running model.py later compares
+them against PyTorch metadata without allocating full weights.
 
-```sh
-mkdir -p "/Volumes/MySSD/vidya-models" &&
-python3 vidya.py serve --store "/Volumes/MySSD/vidya-models" --install
-```
+## First cloud experiment, when ready
 
-Wait for the Vidya model name to appear next to the API address.
-Leave the server running. In another terminal in this repository run
+1. Use a hosted [Colab](https://colab.research.google.com/) GPU runtime. In File → Open notebook → GitHub, enable private repositories and select colab.ipynb in vuppalasaiganesh/vidya. Keep a copy in Drive. No local clone is needed.
+2. Prepare a deduplicated UTF-8 corpus you have permission to use in My Drive/Vidya/pilot-01/corpus.txt. Use 100 KB–50 MB and at least 100 documents, one per line. Reserve the last 5% for validation. Avoid private or sensitive text. Allow about 1 GB of free Drive storage for pilot checkpoints and temporary writes.
+3. Review the code. Set a fine-grained GitHub token scoped to this repo with Contents read-only in Colab Secrets as VIDYA_READ. Grant the notebook access. Paste the full reviewed commit hash into REV. Never paste the token into code. Mount Drive only in a trusted runtime.
+4. Run cells in order. The first training session fits a byte-level BPE tokenizer on training text alone. Each step samples four 256-token windows. A 500-step pilot processes 512,000 token positions including repeats. This validates the pipeline once run successfully. It cannot produce a capable chatbot at this scale.
+5. Keep corpus.txt, tokenizer.json and latest.pt together. The trainer saves model, optimizer and sampling state every 100 steps and at completion. Verify Drive sync before disconnecting. Rerun with the same revision and folder to resume. Increase the total step target to continue. Use a new folder for changed data or code. Only restore trusted checkpoints.
 
-```sh
-python3 vidya.py status
-python3 vidya.py ask "What is 17 times 23?"
-```
+[Colab limits](https://research.google.com/colaboratory/faq.html?hl=en) vary.
+Free sessions may end early and GPU availability is not guaranteed.
+No cloud account, GPU job, or Drive folder is provisioned by this commit.
 
-Expect 391. To test offline operation, disconnect from the network and repeat.
-Stop with Ctrl+C before ejecting the drive. On later starts omit --install.
+## Before attempting 8B
 
-```sh
-python3 vidya.py serve --store "/Volumes/MySSD/vidya-models"
-```
+The pilot uses its own smaller tokenizer and model. Its weights cannot be
+resumed into the full architecture. Train a fresh 65,536-token tokenizer
+and initialize the full network independently.
 
-## Connect your app
+- Validate causal masking, loss reduction, checkpoint recovery, and token throughput on the pilot. Record package versions, data provenance and the commit hash.
+- Build a licensed, filtered corpus with separate evaluation data. Add streaming shards, distributed sampling, sharded optimizer and model state, restartable distributed checkpoints, and multi-GPU validation. The current trainer is single-GPU and pilot-only.
+- Budget about 16.1 GB for 8B BF16 weights alone. FP32 weights, gradients and two Adam moments take about 129 GB together before activations and work buffers. A possible starting point for profiling is four 80 GB GPUs with sharding. Capacity and training time depend on the implementation.
+- An illustrative 160 billion token run at approximately 6 × parameters × tokens costs about 7.7 × 10²¹ floating-point operations. At a sustained 100 TFLOP/s per GPU that is about 21,500 GPU-hours. These are planning assumptions, not minimums or measured results. See [scaling research](https://arxiv.org/abs/2203.15556).
+- After pretraining, evaluate and instruction-tune before building a personal chat API. Text generation, API serving, voice and vision are not implemented here.
 
-Use the [OpenAI-compatible API](https://docs.ollama.com/api/openai-compatibility)
-at `http://127.0.0.1:11439/v1` with model `vidya:8b`.
-A client requiring a key can use a placeholder such as `local`.
-The server has no authentication. Keep it on loopback and use trusted local apps.
-The launcher disables Ollama cloud features. It leaves your default Ollama server alone.
+## Storage
 
-```sh
-curl http://127.0.0.1:11439/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"vidya:8b","messages":[{"role":"user","content":"Explain gravity in one sentence. /no_think"}],"stream":false,"max_tokens":128}'
-```
-
-## Development
-
-Run `python3 -m unittest -v` without weights. Tests mock downloads and chat.
-To customize behavior, edit Modelfile and rerun with --install against the
-same store. The base tag can change upstream. Record its digest from
-`curl http://127.0.0.1:11439/api/tags` before comparing results.
-
-Next milestone is to measure response time, memory pressure and accuracy on
-personal tasks. Keep private examples outside Git. Consider adapter training
-only after measuring recurring errors. Voice and camera input are future work.
+Git tracks source, notebook, configuration and documentation. Keep weights and data
+on durable cloud storage outside the checkout. [GitHub file limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files-on-github)
+exclude normal Git pushes of large checkpoints. No Mac training or local model download is needed.

@@ -1,0 +1,2 @@
+torch>=2.5,<3
+tokenizers>=0.21,<1

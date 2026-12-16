@@ -7,3 +7,12 @@ __pycache__/
 models/
 blobs/
 manifests/
+*.pt
+*.pth
+*.npy
+*.jsonl
+*.tmp
+tokenizer.json
+data/
+runs/
+.ipynb_checkpoints/
