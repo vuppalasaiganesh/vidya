@@ -10,6 +10,8 @@ import uuid
 
 import torch
 from inference import Engine, prompt_ids
+from artwork import Artist
+from feedback import record
 from documents import pdf_pages
 from knowledge import Library
 from local_media import LocalMedia
@@ -53,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'")
+                         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; frame-ancestors 'none'")
         self.end_headers()
 
     def reply(self, obj, status=200):
@@ -69,7 +71,8 @@ class Handler(BaseHTTPRequestHandler):
         engine = self.server.engine
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
                   "/chat.js": ("chat.js", "text/javascript"),
-                  "/media.js": ("media.js", "text/javascript")}
+                  "/media.js": ("media.js", "text/javascript"),
+                  "/extras.js": ("extras.js", "text/javascript")}
         if self.path in assets:
             file, mime = assets[self.path]
             self.headers_for(200, mime)
@@ -131,6 +134,27 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 return self.error("Expected JSON object.")
+            if self.path == "/feedback":
+                if body.get("approved") is not True:
+                    return self.error("Review and approve a corrected answer first.")
+                record(self.server.library, body.get("prompt"), body.get("answer"))
+                return self.reply({"saved": True})
+            if self.path == "/art":
+                if not self.server.lock.acquire(blocking=False):
+                    return self.error("Wait for the current operation.", 429)
+                try:
+                    png = self.server.artist.render(body.get("prompt"))
+                except ImportError:
+                    return self.error("Install requirements-extras.txt.", 503)
+                except ValueError as exc:
+                    return self.error(str(exc))
+                except Exception:
+                    return self.error("Check the local image pipeline and available memory.", 500)
+                finally:
+                    self.server.lock.release()
+                self.headers_for(200, "image/png")
+                self.wfile.write(png)
+                return
             if self.path == "/library/save":
                 if not self.server.lock.acquire(blocking=False):
                     return self.error("Wait for the active generation or import to finish.", 429)
@@ -173,10 +197,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers_for(200, "text/event-stream")
                 chunk({"role": "assistant"})
             question = body["messages"][-1]["content"].strip()
-            explicit = question.partition(" ")[0] in ("/calc", "/time", "/search")
+            explicit = question.partition(" ")[0] in ("/calc", "/time", "/search", "/web", "/read", "/research")
             if any(local.values()) or explicit:
                 ids, evidence = enrich(self.server.engine, self.server.library,
-                                       body["messages"], local, event)
+                                       body["messages"], local, event, self.server.online)
                 if explicit and not evidence:
                     raise ValueError("Too little context left for the tool result. Start a new chat.")
                 limit = min(limit, self.server.engine.cfg.context-len(ids))
@@ -232,11 +256,15 @@ if __name__ == "__main__":
     p.add_argument("--semantic", action="store_true", help="Index documents with local Vidya vectors")
     p.add_argument("--speech-model", type=Path, help="Local faster-whisper model folder")
     p.add_argument("--vision-model", type=Path, help="Local SmolVLM instruction model folder")
+    p.add_argument("--art-model", type=Path, help="Local Stable Diffusion 1.x folder")
+    p.add_argument("--web", action="store_true", help="Enable explicit online search commands")
     args = p.parse_args()
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.online = args.web
+        server.artist = Artist(args.art_model, engine.device)
         server.media = media
         server.library = Library(args.storage, engine if args.semantic else None)
         server.library.reindex()

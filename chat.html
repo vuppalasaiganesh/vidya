@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/chat.css">
 <script src="/chat.js" defer></script>
 <script src="/media.js" defer></script>
+<script src="/extras.js" defer></script>
 </head>
 <body>
 <header>
@@ -43,6 +44,22 @@
 <p id="photoResult" role="status"></p>
 <button id="include" hidden>Add result to draft</button>
 </dialog>
+<dialog id="artBox" aria-labelledby="artTitle">
+<div class="actions"><h2 id="artTitle">Create an image</h2><button id="closeArt">Close</button></div>
+<textarea id="artPrompt" rows="4" maxlength="600" aria-label="Image description" placeholder="Describe an original image…"></textarea>
+<button id="draw">Generate locally</button>
+<p id="artStatus" role="status"></p>
+<img id="artPreview" alt="Generated image" hidden>
+<a id="downloadArt" download="vidya.png" hidden>Save PNG</a>
+</dialog>
+<dialog id="correction" aria-labelledby="correctTitle">
+<div class="actions"><h2 id="correctTitle">Teach Vidya</h2><button id="closeCorrection">Close</button></div>
+<p>Review a standalone question and its ideal answer. This saves a training example separately from chat history. Training happens later.</p>
+<label>Question<textarea id="correctPrompt" rows="3" maxlength="16000"></textarea></label>
+<label>Corrected answer<textarea id="correctAnswer" rows="6" maxlength="16000"></textarea></label>
+<button id="approve">Approve for training</button>
+<p id="feedbackStatus" role="status"></p>
+</dialog>
 <main>
 <section id="intro">
 <div class="mark" aria-hidden="true">✳</div>
@@ -63,12 +80,15 @@
 <label><input type="checkbox" id="memory" checked>Memory</label>
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>
-<details><summary>Commands</summary>Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
+<label><input type="checkbox" id="agent">Agent</label>
+<label><input type="checkbox" id="review">Check answer</label>
+<details><summary>Commands</summary>With --web, /web query searches, /read https://… reads a page and /research query also visits up to two results. These commands go online. Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
 </div>
 <div class="mediaButtons">
 <button type="button" id="dictate" disabled>Dictate</button>
 <button type="button" id="discard" hidden>Discard</button>
 <button type="button" id="imageButton" disabled>Ask about image</button>
+<button type="button" id="artButton">Create image</button>
 <label><input type="checkbox" id="aloud">Read replies aloud</label>
 </div>
 <textarea id="input" aria-label="Message Vidya" rows="2" maxlength="16000" placeholder="Message Vidya…" disabled></textarea>

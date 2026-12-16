@@ -1,0 +1,6 @@
+-r requirements-media.txt
+diffusers>=0.34,<1
+accelerate>=1,<2
+ddgs>=9,<10
+beautifulsoup4>=4.12,<5
+urllib3>=2.5,<3

@@ -43,6 +43,8 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | local_tools.py | Calculator, clock and local search with optional model selection |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
 
+See [feedback, answer review, agents, web search and image creation](EXTRAS.md) for the optional workflows.
+
 See [voice and images](MEDIA.md) for offline dictation, spoken responses and visual questions.
 
 See [GPU settings, semantic search and saved conversations](DEVICES.md) for the new local workflows.

@@ -33,7 +33,12 @@ function message(role, text) {
     speak.className = 'readReply';
     speak.textContent = 'Read aloud';
     speak.onclick = () => playReply(content.textContent, speak);
-    row.append(copy, speak);
+    const teach = document.createElement('button');
+    teach.textContent = 'Correct answer';
+    teach.onclick = () => {
+      if (!active && !mediaBusy) correctAnswer(row.previousElementSibling.querySelector('div').textContent,content.textContent);
+    };
+    row.append(copy, speak, teach);
   }
   const remember = document.createElement('button');
   remember.textContent = 'Save note';
@@ -51,7 +56,7 @@ function message(role, text) {
 }
 
 function busy(on) {
-  for (const key of ['memory','documents','tools','library','past','persist']) $(key).disabled = on;
+  for (const key of ['memory','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -73,7 +78,7 @@ async function stream(job, messages, reply) {
   const response = await post('/v1/chat/completions', {
     model: model.id, messages:messages.map(({role,content})=>({role,content})), temperature: Number($('temp').value), stream: true,
     max_tokens: Math.min(512, model.context),
-    vidya: {memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked}
+    vidya: {memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
   });
   if (!response.ok) throw Error((await response.json()).error.message);
   const reader = job.reader = response.body.getReader();
@@ -187,6 +192,14 @@ function showSources(reply, sources) {
     const excerpt = document.createElement('div');
     excerpt.textContent = source.text;
     detail.append(heading, excerpt);
+    if (source.url && source.url.startsWith('https://')) {
+      const link = document.createElement('a');
+      link.href = source.url;
+      link.rel = 'noopener noreferrer';
+      link.target = '_blank';
+      link.textContent = source.url;
+      detail.append(link);
+    }
   }
   reply.parentElement.append(detail);
 }

@@ -71,7 +71,7 @@ training. Use explicit commands when automatic selection is unreliable.
 
 The optional Vidya extension on POST /v1/chat/completions is
 `"vidya":{"memory":true,"documents":true,"tools":false}`.
-All three flags default to false for API clients. The browser enables
+For multi-step actions and public web commands see [optional workflows](EXTRAS.md). All three flags default to false for API clients. The browser enables
 memory and documents initially. Explicit /calc and /time remain available
 with automatic selection off. Evidence appears as vidya_sources in a JSON
 response or a stream chunk. External OpenAI function schemas are unsupported.

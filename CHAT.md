@@ -25,7 +25,7 @@ scoring token. Stop requests cancellation between decoding steps or prompt
 chunks. The browser retains partial text when stopped. New chat or reload
 clears the display. History reopens saved chats in this browser. Ctrl+C stops the server.
 
-The UI uses local HTML, CSS and JavaScript. No remote scripts, analytics,
+The UI uses local HTML, CSS and JavaScript. [Explicit web commands](EXTRAS.md) require --web and send queries or page requests online. No remote scripts, analytics,
 inference provider, account or API key are required. Notes and imported documents persist in the
 [local library](LIBRARY.md). Browser extensions, clipboard history and other
 software on your device remain outside its control. The loopback server
