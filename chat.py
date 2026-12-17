@@ -1,5 +1,6 @@
 """Loopback-only Vidya chat server. One generation at a time."""
 import argparse
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 import uuid
 
 import torch
+from dialogue import Holdback, parse_calls, tool_specs
 from inference import Engine, prompt_ids
 from artwork import Artist
 from feedback import record
@@ -18,23 +20,91 @@ from local_media import LocalMedia
 from local_tools import enrich, options
 
 
+CHAT_KEYS = {"model", "messages", "temperature", "max_tokens", "max_completion_tokens",
+             "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
+             "stop", "top_p", "n", "seed", "user", "response_format",
+             "frequency_penalty", "presence_penalty"}
+
+
+def tool_choice(value, specs):
+    """Normalize OpenAI tool_choice to auto, none, required or a function name."""
+    if value is None:
+        return "auto"
+    if value in ("auto", "none", "required"):
+        if value == "required" and not specs:
+            raise ValueError("tool_choice required needs tools.")
+        return value
+    if not isinstance(value, dict) or value.get("type") != "function" or not isinstance(value.get("function"), dict):
+        raise ValueError("Unsupported tool_choice.")
+    name = value["function"].get("name")
+    if name not in {s["name"] for s in specs}:
+        raise ValueError("tool_choice names a function that is not in tools.")
+    return name
+
+
 def request_args(body, engine):
+    """Validate an OpenAI-compatible request. Returns ids, limit, temperature, stream, extra."""
     if not isinstance(body, dict) or body.get("model") != engine.name:
         raise ValueError(f"Select {engine.name}.")
-    if set(body) - {"model", "messages", "temperature", "max_tokens", "stream"}:
-        raise ValueError("Unsupported chat option.")
+    if set(body) - CHAT_KEYS:
+        raise ValueError("Unsupported chat option: " + ", ".join(sorted(set(body) - CHAT_KEYS)))
     temp = body.get("temperature", 0.7)
-    limit = body.get("max_tokens", 256)
+    limit = body.get("max_completion_tokens", body.get("max_tokens", 256))
     stream = body.get("stream", False)
+    top_p = body.get("top_p", 1)
+    seed = body.get("seed")
     if type(temp) not in (int, float) or not 0 <= temp <= 2 or (0 < temp < 0.001):
         raise ValueError("Choose zero or a temperature from 0.001 through 2.")
     if type(limit) is not int or limit < 1 or type(stream) is not bool:
         raise ValueError("Invalid max_tokens or stream.")
-    ids = prompt_ids(body.get("messages"), engine.tok)
-    room = engine.cfg.context - len(ids)
+    if type(top_p) not in (int, float) or not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1].")
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**63):
+        raise ValueError("seed must be a non-negative integer.")
+    if body.get("n", 1) != 1:
+        raise ValueError("Only n=1 is supported.")
+    for penalty in ("frequency_penalty", "presence_penalty"):
+        if body.get(penalty, 0) != 0:
+            raise ValueError(f"{penalty} is not supported; use 0.")
+    if body.get("user") is not None and not isinstance(body["user"], str):
+        raise ValueError("user must be a string.")
+    if type(body.get("parallel_tool_calls", True)) is not bool:
+        raise ValueError("parallel_tool_calls must be true or false.")
+    options = body.get("stream_options") or {}
+    if not isinstance(options, dict) or set(options) - {"include_usage"}:
+        raise ValueError("stream_options supports include_usage only.")
+    stops = body.get("stop") or []
+    stops = [stops] if isinstance(stops, str) else stops
+    if (not isinstance(stops, list) or len(stops) > 4
+            or any(not isinstance(x, str) or not 0 < len(x) <= 64 for x in stops)):
+        raise ValueError("stop takes up to four strings of 1-64 characters.")
+    fmt = (body.get("response_format") or {"type": "text"})
+    if not isinstance(fmt, dict) or fmt.get("type") not in ("text", "json_object"):
+        raise ValueError("response_format supports text and json_object.")
+    tools = body.get("tools")
+    specs = tool_specs(tools) if tools is not None else []
+    choice = tool_choice(body.get("tool_choice"), specs)
+    if choice == "none":
+        specs = []
+    # Prefill steers the reply. A forced function or JSON mode starts the answer for the model.
+    prefill = ""
+    if choice == "required":
+        prefill = '<tool_call>{"name":"'
+    elif choice not in ("auto", "none"):
+        prefill = '<tool_call>{"name":' + json.dumps(choice) + ',"arguments":'
+    elif fmt["type"] == "json_object":
+        prefill = "{"
+    template = dict(tools=tools if specs else None, choice=choice)
+    ids = prompt_ids(body.get("messages"), engine.tok, **template)
+    prefill_ids = engine.tok.encode(prefill).ids if prefill else []
+    room = engine.cfg.context - len(ids) - len(prefill_ids)
     if room < 1:
         raise ValueError("Conversation is full. Start a new chat or shorten the message.")
-    return ids, min(limit, room), temp, stream
+    extra = dict(specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
+                 stops=stops, top_p=float(top_p), seed=seed,
+                 usage=options.get("include_usage") is True,
+                 parallel=body.get("parallel_tool_calls", True))
+    return ids, min(limit, room), temp, stream, extra
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -119,6 +189,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("Local media processing failed. Check model files and memory.", 500)
         self.reply(result)
 
+    def embeddings(self, body):
+        """OpenAI-compatible embeddings from Vidya hidden states (local, no service)."""
+        engine = self.server.engine
+        if set(body) - {"model", "input", "encoding_format", "user"} or body.get("model") != engine.name:
+            return self.error(f"Select {engine.name} with input and optional encoding_format.")
+        texts = body.get("input")
+        texts = [texts] if isinstance(texts, str) else texts
+        fmt = body.get("encoding_format", "float")
+        if (not isinstance(texts, list) or not 0 < len(texts) <= 64 or fmt not in ("float", "base64")
+                or any(not isinstance(t, str) or not 0 < len(t.strip()) <= 16000 for t in texts)):
+            return self.error("Send 1-64 non-empty strings up to 16,000 characters each.")
+        if not self.server.lock.acquire(blocking=False):
+            return self.error("Another task is in progress.", 429)
+        try:
+            vectors = [engine.vector(t) for t in texts]
+        finally:
+            self.server.lock.release()
+        used = sum(min(len(engine.tok.encode(t).ids), 384, engine.cfg.context) for t in texts)
+        data = [dict(object="embedding", index=i, embedding=(
+                    base64.b64encode(v.tobytes()).decode() if fmt == "base64" else v.tolist()))
+                for i, v in enumerate(vectors)]
+        return self.reply(dict(object="list", data=data, model=engine.name,
+                               usage=dict(prompt_tokens=used, total_tokens=used)))
+
     def do_POST(self):
         if not self.local():
             return
@@ -128,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("Use application/json.", 415)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            cap = 6_100_000 if self.path == "/library/save" else 131072
+            cap = {"/library/save": 6_100_000, "/v1/embeddings": 1_100_000}.get(self.path, 262144)
             if not 0 < length <= cap:
                 return self.error(f"Request must be 1–{cap} bytes.", 413)
             body = json.loads(self.rfile.read(length))
@@ -167,6 +261,15 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     self.server.lock.release()
                 return self.reply({"id": item})
+            if self.path == "/library/search":
+                query, kind, count = body.get("query"), body.get("kind", "document"), body.get("limit", 4)
+                if (not isinstance(query, str) or not 0 < len(query.strip()) <= 256
+                        or kind not in ("memory", "document") or type(count) is not int
+                        or not 1 <= count <= 8):
+                    return self.error("Send query (1-256 chars), kind memory|document and limit 1-8.")
+                return self.reply({"results": self.server.library.search(query, kind, count)})
+            if self.path == "/v1/embeddings":
+                return self.embeddings(body)
             if self.path == "/library/delete":
                 self.server.library.delete(body.get("id"))
                 return self.reply({})
@@ -177,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path != "/v1/chat/completions":
                 return self.error("Unknown route", 404)
             local = options(body.pop("vidya", {}))
-            ids, limit, temp, stream = request_args(body, self.server.engine)
+            ids, limit, temp, stream, extra = request_args(body, self.server.engine)
         except sqlite3.Error:
             return self.error("Local storage unavailable.", 500)
         except (TypeError, ValueError, RecursionError) as exc:
@@ -188,44 +291,71 @@ class Handler(BaseHTTPRequestHandler):
         event = self.server.active[cid] = threading.Event()
         meta = dict(id=cid, created=int(time.time()), model=self.server.engine.name)
         evidence = []
-        def chunk(delta, finish=None, **extra):
-            obj = dict(meta, object="chat.completion.chunk", **extra,
+        def chunk(delta, finish=None, **fields):
+            obj = dict(meta, object="chat.completion.chunk", **fields,
                        choices=[dict(index=0, delta=delta, finish_reason=finish)])
             self.wfile.write(("data: "+json.dumps(obj)+"\n\n").encode())
         try:
             if stream:
                 self.headers_for(200, "text/event-stream")
                 chunk({"role": "assistant"})
-            question = body["messages"][-1]["content"].strip()
+            last = body["messages"][-1]
+            question = last["content"].strip() if last["role"] == "user" else ""
             explicit = question.partition(" ")[0] in ("/calc", "/time", "/search", "/web", "/read", "/research")
-            if any(local.values()) or explicit:
+            if question and (any(local.values()) or explicit):
                 ids, evidence = enrich(self.server.engine, self.server.library,
-                                       body["messages"], local, event, self.server.online)
+                                       body["messages"], local, event, self.server.online,
+                                       **extra["template"])
                 if explicit and not evidence:
                     raise ValueError("Too little context left for the tool result. Start a new chat.")
-                limit = min(limit, self.server.engine.cfg.context-len(ids))
+                limit = min(limit, self.server.engine.cfg.context-len(ids)-len(extra["prefill_ids"]))
+                if limit < 1:
+                    raise ValueError("Conversation is full. Start a new chat or shorten the message.")
                 if stream and evidence:
                     chunk({}, vidya_sources=evidence)
                 if not stream and evidence:
                     meta["vidya_sources"] = evidence
-            text = ""
-            for count, (piece, finish) in enumerate(
-                    self.server.engine.generate(ids, limit, temp, event), 1):
-                if stream:
-                    if piece:
-                        chunk({"content": piece})
-                    if finish:
-                        chunk({}, finish)
-                else:
-                    text += piece
+            specs = extra["specs"]
+            hold = Holdback(extra["stops"], tools=bool(specs))
+            first = hold.feed(extra["prefill"])
+            if stream and first:
+                chunk({"content": first})
+            count, finish = 0, "stop"
+            for count, (piece, done) in enumerate(self.server.engine.generate(
+                    ids + extra["prefill_ids"], limit, temp, event,
+                    extra["top_p"], extra["seed"]), 1):
+                out = hold.feed(piece)
+                if stream and out:
+                    chunk({"content": out})
+                if hold.stopped:
+                    break
+                finish = done or finish
+            tail = hold.flush()
+            if stream and tail:
+                chunk({"content": tail})
+            content, calls, errors = parse_calls(hold.text, specs) if specs else (hold.text, [], [])
+            if not extra["parallel"]:
+                calls = calls[:1]
+            if calls:
+                finish = "tool_calls"
+            if errors:
+                meta["vidya_tool_errors"] = errors
+            usage = dict(prompt_tokens=len(ids), completion_tokens=count,
+                         total_tokens=len(ids)+count)
             if stream:
+                if calls:
+                    chunk({"tool_calls": [dict(call, index=i) for i, call in enumerate(calls)]})
+                chunk({}, finish)
+                if extra["usage"]:
+                    self.wfile.write(("data: "+json.dumps(dict(meta, object="chat.completion.chunk",
+                                      choices=[], usage=usage))+"\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
             else:
+                message = dict(role="assistant", content=content if (content or not calls) else None)
+                if calls:
+                    message["tool_calls"] = calls
                 self.reply(dict(meta, object="chat.completion",
-                    choices=[dict(index=0, message=dict(role="assistant", content=text),
-                                  finish_reason=finish)],
-                    usage=dict(prompt_tokens=len(ids), completion_tokens=count,
-                               total_tokens=len(ids)+count)))
+                    choices=[dict(index=0, message=message, finish_reason=finish)], usage=usage))
         except ValueError as exc:
             if stream:
                 payload = json.dumps({"error": {"message": str(exc)}})

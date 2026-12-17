@@ -74,7 +74,7 @@ The optional Vidya extension on POST /v1/chat/completions is
 For multi-step actions and public web commands see [optional workflows](EXTRAS.md). All three flags default to false for API clients. The browser enables
 memory and documents initially. Explicit /calc and /time remain available
 with automatic selection off. Evidence appears as vidya_sources in a JSON
-response or a stream chunk. External OpenAI function schemas are unsupported.
+response or a stream chunk. OpenAI function calling, embeddings and an MCP server are described in [integrations](INTEGRATIONS.md).
 
 GET /library returns IDs, titles, kinds, sizes and note contents.
 POST /library/save accepts JSON fields kind (memory or document), title and

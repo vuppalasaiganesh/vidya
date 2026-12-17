@@ -72,7 +72,7 @@ def invoke(call, library, docs):
     raise ValueError("Unknown tool, unavailable document access or invalid argument.")
 
 
-def enrich(engine, library, messages, opts, event, online=False):
+def enrich(engine, library, messages, opts, event, online=False, **template):
     from reasoning import agent, review
     question = messages[-1]["content"].strip()
     command, _, argument = question.partition(" ")
@@ -83,7 +83,7 @@ def enrich(engine, library, messages, opts, event, online=False):
             raise ValueError("Web disabled. Launch with --web to enable public research.")
         from public_web import research
         rows = research(command, argument.strip(), event)
-        return fit(engine, messages, rows)
+        return fit(engine, messages, rows, **template)
     if command in ("/calc", "/time", "/search"):
         if command == "/search" and not docs:
             raise ValueError("Enable Documents for /search.")
@@ -99,7 +99,7 @@ def enrich(engine, library, messages, opts, event, online=False):
                 pass
     direct = command in ("/calc", "/time", "/search")
     if direct:
-        return fit(engine, messages, rows)
+        return fit(engine, messages, rows, **template)
     memories = library.recall(question) if opts["memory"] else []
     if docs and not any(r["kind"] == "document" for r in rows):
         docs_found = library.search(question, "document")
@@ -110,12 +110,12 @@ def enrich(engine, library, messages, opts, event, online=False):
         check = review(engine, messages, rows, event)
         if check:
             rows.append(check)
-    return fit(engine, messages, rows)
+    return fit(engine, messages, rows, **template)
 
 
-def fit(engine, messages, rows):
+def fit(engine, messages, rows, **template):
     """Budget references using the actual tokenizer. Never truncate conversation turns."""
-    ids = prompt_ids(messages, engine.tok)
+    ids = prompt_ids(messages, engine.tok, **template)
     reserve = min(128, engine.cfg.context//4)
     ceiling = engine.cfg.context - reserve
     accepted = []
@@ -132,7 +132,7 @@ def fit(engine, messages, rows):
                 break
             excerpt = row["text"][:size]
             block = label+"\n"+json.dumps(excerpt, ensure_ascii=False)+"\n"
-            trial = prompt_ids([dict(role="system", content=prefix+block), *messages], engine.tok)
+            trial = prompt_ids([dict(role="system", content=prefix+block), *messages], engine.tok, **template)
             if len(trial) <= ceiling:
                 prefix += block
                 ids = trial

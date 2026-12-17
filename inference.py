@@ -14,6 +14,7 @@ from tokenizers import Tokenizer
 
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
+from dialogue import encode_turns, turns
 from model import Vidya, rope_tables, rotate
 
 
@@ -73,25 +74,9 @@ class Matrix:
         return (rows.reshape(-1, self.k//64, 64).float()*scales.unsqueeze(-1)).reshape(-1, self.k)
 
 
-def prompt_ids(messages, tok):
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("Provide a conversation ending in a user message.")
-    expected = "user"
-    ids = []
-    for i, msg in enumerate(messages):
-        if not isinstance(msg, dict):
-            raise ValueError("Invalid message.")
-        role, content = msg.get("role"), msg.get("content")
-        if role != expected and not (i == 0 and role == "system"):
-            raise ValueError("Use an optional system message then alternating user and assistant turns.")
-        if not isinstance(content, str) or not content.strip() or "<eos>" in content:
-            raise ValueError("Each message needs plain text without EOS markers.")
-        ids.extend(tok.encode(role+"\n").ids)
-        ids.extend(tok.encode(content.strip()).ids)
-        ids.append(tok.token_to_id("<eos>"))
-        expected = "assistant" if role == "user" else "user"
-    if expected != "assistant":
-        raise ValueError("End the conversation with a user message.")
+def prompt_ids(messages, tok, tools=None, choice="auto"):
+    """Render a request with the shared vidya-dialogue-v1 template, ready for the reply."""
+    ids, _ = encode_turns(turns(messages, tools, choice, final="prompt"), tok)
     return ids + tok.encode("assistant\n").ids
 
 
@@ -188,8 +173,21 @@ class Engine:
                     for i in range(0, len(ids), 32))
         return F.normalize(total, dim=0).cpu().numpy().astype("<f4")
 
-    def generate(self, ids, maximum, temperature, cancelled):
+    @staticmethod
+    def pick(logits, temperature, top_p=1.0, generator=None):
+        if not temperature:
+            return logits.argmax().item()
+        probs = (logits.float()/temperature).softmax(0).cpu()
+        if top_p < 1:
+            # Nucleus sampling: keep the smallest set of tokens whose mass reaches top_p.
+            ranked, order = probs.sort(descending=True)
+            keep = ranked.cumsum(0) - ranked < top_p
+            probs = torch.zeros_like(probs).scatter(0, order[keep], ranked[keep])
+        return torch.multinomial(probs, 1, generator=generator).item()
+
+    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None):
         cache, output, emitted = {}, [], ""
+        generator = None if seed is None else torch.Generator().manual_seed(seed)
         for start in range(0, len(ids), 32):
             if cancelled.is_set():
                 return
@@ -197,10 +195,7 @@ class Engine:
         for i in range(maximum):
             if cancelled.is_set():
                 return
-            if temperature:
-                token = torch.multinomial((logits/temperature).softmax(0), 1).item()
-            else:
-                token = logits.argmax().item()
+            token = self.pick(logits, temperature, top_p, generator)
             stop = token == self.eos
             if not stop:
                 output.append(token)
