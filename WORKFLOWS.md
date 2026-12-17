@@ -40,6 +40,7 @@ one conversation, for example
 ```
 
 The optional system message precedes alternating user and assistant turns.
+Tool-calling rows may add a `tools` field and `tool` turns; see [integrations](INTEGRATIONS.md).
 End with an assistant message. Empty content, literal <eos>, overlong
 examples and repeated user prompts across train and validation are rejected.
 Check near duplicates and overlap with pretraining data separately.

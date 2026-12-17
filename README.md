@@ -58,10 +58,14 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | finetune.py | Supervised instruction tuning with assistant-only targets |
 | export.py | FP16, INT8 and packed INT4 SafeTensors bundles and dense loader |
 | inference.py and packed.cpp | CPU, Metal and CUDA inference with KV cache |
-| chat.py | Local streaming browser chat and text Chat Completions subset |
+| chat.py | Local streaming browser chat and OpenAI-compatible chat, tools and embeddings API |
+| dialogue.py | Shared dialogue template, tool-call rendering, parsing and schema checks |
+| mcp_server.py | Model Context Protocol server for Claude and other agents |
 | knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
+
+See [integrations](INTEGRATIONS.md) for OpenAI-compatible function calling, embeddings and the MCP server for Claude and other agents.
 
 See [feedback, answer review, agents, web search and image creation](EXTRAS.md) for the optional workflows.
 

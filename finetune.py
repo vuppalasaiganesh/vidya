@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from tokenizers import Tokenizer
 
 from corpus import sample
+from dialogue import encode_turns, turns
 from model import param_groups
 from evaluate import evaluate
 from pretrain import rate
@@ -19,28 +20,15 @@ from runtime import common, read_metadata, restore, save, session
 TEMPLATE = "vidya-dialogue-v1"
 
 
-def encode(messages, tok, context):
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("Expected messages")
-    ids, labels, prompts = [], [], []
-    expected = "user"
-    eos = tok.token_to_id("<eos>")
-    for i, msg in enumerate(messages):
-        role, text = msg["role"], msg["content"]
-        if not isinstance(text, str) or not text.strip() or "<eos>" in text:
-            raise ValueError("Invalid content")
-        if role != expected and not (i == 0 and role == "system"):
-            raise ValueError("Expected optional system then alternating user and assistant")
-        header = tok.encode(role + "\n").ids
-        content = tok.encode(text.strip()).ids + [eos]
-        ids.extend(header + content)
-        labels.extend([-100] * len(header))
-        labels.extend(content if role == "assistant" else [-100] * len(content))
-        if role == "user":
-            prompts.append(hashlib.sha256(" ".join(text.split()).encode()).digest())
-        expected = "assistant" if role == "user" else "user"
-    if role != "assistant" or len(ids) > context + 1:
+def encode(messages, tok, context, tools=None):
+    """Training row with loss only on assistant turns, including their tool calls."""
+    segments = turns(messages, tools, final="assistant")
+    ids, owners = encode_turns(segments, tok)
+    if len(ids) > context + 1:
         raise ValueError("Must finish with assistant and fit model context")
+    labels = [t if own else -100 for t, own in zip(ids, owners)]
+    prompts = [hashlib.sha256(" ".join(m["content"].split()).encode()).digest()
+               for m in messages if m.get("role") == "user"]
     return torch.tensor([ids[:-1], labels[1:]], dtype=torch.int32), prompts
 
 
@@ -61,7 +49,8 @@ class Dialogues:
                     if not raw.strip():
                         continue
                     try:
-                        row, prompts = encode(json.loads(raw)["messages"], tok, self.cfg.context)
+                        item = json.loads(raw)
+                        row, prompts = encode(item["messages"], tok, self.cfg.context, item.get("tools"))
                     except (ValueError, KeyError, TypeError) as exc:
                         raise ValueError(f"Invalid dialogue at {path}:{line}: {exc}") from exc
                     if seen.intersection(prompts):
