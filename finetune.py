@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from tokenizers import Tokenizer
 
 from corpus import sample
+from model import param_groups
 from evaluate import evaluate
 from pretrain import rate
 from runtime import common, read_metadata, restore, save, session
@@ -115,7 +116,7 @@ def run(args, rt, base):
     rt.emit(dict(plan=plan, start=start, profile=base.name, dataset=data.id,
                  parent=str(source)), log)
     net = rt.build(base, args.seed)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01, foreach=False)
+    opt = torch.optim.AdamW(param_groups(net, 0.01), lr=args.lr, foreach=False)
     restore(source, net, opt if args.resume else None)
     for step in range(start+1, args.steps+1):
         tick = time.monotonic()
