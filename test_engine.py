@@ -17,7 +17,7 @@ from runtime import Runtime, restore, save
 class EngineChecks(unittest.TestCase):
     def test_count_and_causality(self):
         with torch.device("meta"):
-            self.assertEqual(sum(p.numel() for p in Vidya(FULL).parameters()), 8053329920)
+            self.assertEqual(sum(p.numel() for p in Vidya(FULL).parameters()), 8053338112)
         net = Vidya(Config(vocab=32, width=16, hidden=32, context=8,
                            heads=4, kv_heads=2, layers=2)).eval()
         ids = torch.arange(8)[None, :]
@@ -25,6 +25,24 @@ class EngineChecks(unittest.TestCase):
         ids = ids.clone()
         ids[:, 4:] += 10
         torch.testing.assert_close(prefix, net(ids)[:, :4])
+
+    def test_gqa_matches_expanded_heads(self):
+        torch.manual_seed(0)
+        c = Config(vocab=32, width=16, hidden=32, context=8, heads=4, kv_heads=2, layers=1)
+        block = Vidya(c).blocks[0].eval()
+        x = torch.randn(2, 8, 16)
+        cos, sin = Vidya(c).cos, Vidya(c).sin
+        d, k = 16, block.k
+        q, kk, v = [p.view(2, 8, -1, 4).transpose(1, 2)
+                    for p in block.qkv(block.norm1(x)).split((d, k, k), -1)]
+        q, kk = block.q_norm(q), block.k_norm(kk)
+        from model import rotate
+        q, kk = rotate(q, cos, sin), rotate(kk, cos, sin)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q, kk.repeat_interleave(2, 1), v.repeat_interleave(2, 1), is_causal=True)
+        h = x + block.out(ref.transpose(1, 2).reshape(2, 8, d))
+        g, u = block.up(block.norm2(h)).chunk(2, -1)
+        torch.testing.assert_close(block(x, cos, sin), h + block.down(torch.nn.functional.silu(g) * u))
 
     def test_partition_and_schedule(self):
         for epoch in range(3):

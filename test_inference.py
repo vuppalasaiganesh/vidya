@@ -43,6 +43,10 @@ class ChatChecks(unittest.TestCase):
             config = Config(vocab=256, width=64, hidden=128, layers=2, heads=4,
                             kv_heads=2, context=16)
             reference = Vidya(config).eval()
+            with torch.no_grad():
+                for name, w in reference.named_parameters():
+                    if w.ndim == 1:
+                        w.uniform_(0.5, 1.5)  # exercise every norm gain, including QK-norm
             engine = Engine.__new__(Engine)
             engine.cfg, engine.weights = config, {}
             engine.cos, engine.sin = reference.cos, reference.sin

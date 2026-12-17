@@ -8,20 +8,40 @@ no pretrained weights, downloaded tokenizer, teacher model or hosted inference A
 
 | Setting | Pilot | Vidya 8B |
 |---|---:|---:|
-| Trainable parameters | 26,223,104 | 8,053,329,920 |
+| Trainable parameters | 26,224,128 | 8,053,338,112 |
 | Layers | 8 | 32 |
 | Model width | 512 | 4,096 |
 | Attention heads / key-value heads | 8 / 2 | 32 / 8 |
 | Feed-forward width | 1,536 | 16,384 |
 | Vocabulary capacity | 4,096 | 65,536 |
-| Context tokens | 256 | 2,048 |
+| Context tokens | 256 | 8,192 |
+| RoPE base | 10,000 | 500,000 |
+| Query/key RMSNorm | yes | yes |
 
 [model.py](model.py) defines a causal Transformer with rotary positions, grouped
-query attention, RMSNorm, SwiGLU, and shared input/output embeddings.
-For width d, key/value width k, hidden width h, vocabulary v and L layers,
-the parameter count is d × (v + 1 + L × (2d + 2k + 3h + 2)).
-The counts above are design calculations. Running model.py later compares
+query attention, per-head query/key RMSNorm, RMSNorm, SwiGLU, and shared
+input/output embeddings. For width d, key/value width k, head width e, hidden
+width h, vocabulary v and L layers, the parameter count is
+d × (v + 1 + L × (2d + 2k + 3h + 2)) + 2eL.
+The counts above are design calculations. Running model.py compares
 them against PyTorch metadata without allocating full weights.
+
+### Efficiency and stability choices
+
+All of these are published techniques from open models and papers. None are
+copied from a proprietary model.
+
+| Choice | Where | Effect |
+|---|---|---|
+| Grouped query attention via `enable_gqa` | model.py, inference.py | 4× smaller KV cache; K/V are no longer copied per query head |
+| Query/key RMSNorm | model.py, inference.py | Bounds attention logits so higher learning rates stay stable |
+| RoPE base 500,000 with float64 tables | model.py | Keeps positions distinguishable across 8,192 tokens and leaves room for later context extension |
+| Depth-scaled residual init | model.py | Output and down projections start at 0.02/√(2L) so activations do not grow with depth |
+| No weight decay on norm gains | pretrain.py, finetune.py | Decay applies to matrices only |
+| z-loss 1e-4 | pretrain.py (`--z-loss`) | Keeps the softmax normalizer near 1 and prevents logit drift in BF16 |
+| Activation checkpointing, FSDP2, BF16 | existing | Unchanged |
+
+Checkpoints and bundles from the earlier 2,048-token layout are not compatible.
 
 ## Training and evaluation
 

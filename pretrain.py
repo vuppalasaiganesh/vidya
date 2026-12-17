@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from corpus import sample
 from evaluate import evaluate
+from model import param_groups
 from runtime import common, session, save, read_metadata, restore
 
 
@@ -23,7 +24,7 @@ def rate(step, plan):
 
 def train(args, rt, data):
     plan = {key: getattr(args, key) for key in
-            ("seed", "steps", "warmup", "lr", "batch", "accumulate")}
+            ("seed", "steps", "warmup", "lr", "batch", "accumulate", "z_loss")}
     plan["world"] = rt.world
     batch = args.batch * rt.world
     per_step = batch * args.accumulate
@@ -45,8 +46,8 @@ def train(args, rt, data):
     rt.emit(dict(plan=plan, dataset=data.id, start=start, profile=data.name,
                  torch_version=torch.__version__, tokens_per_step=per_step*data.cfg.context), log)
     net = rt.build(data, args.seed)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, betas=(0.9, 0.95),
-                            weight_decay=0.1, foreach=False)
+    opt = torch.optim.AdamW(param_groups(net, 0.1), lr=args.lr, betas=(0.9, 0.95),
+                            foreach=False)
     if args.resume:
         restore(args.resume, net, opt)
     for step in range(start+1, args.steps+1):
@@ -63,10 +64,13 @@ def train(args, rt, data):
             x, y = data.batch("train", indices, rt.device)
             with rt.precision():
                 logits = net(x)
-                loss = F.cross_entropy(logits.flatten(0, 1), y.reshape(-1))
-            (loss / args.accumulate).backward()
+                flat = logits.flatten(0, 1)
+                loss = F.cross_entropy(flat, y.reshape(-1))
+                # z-loss keeps the softmax normalizer near 1 and prevents logit drift.
+                objective = loss + args.z_loss * flat.float().logsumexp(-1).square().mean()
+            (objective / args.accumulate).backward()
             value += loss.detach() / args.accumulate
-            del logits, loss
+            del logits, flat, loss, objective
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, foreach=False)
         if hasattr(norm, "full_tensor"):
             norm = norm.full_tensor()
@@ -94,11 +98,14 @@ def main():
                               save_every=100, eval_every=100, eval_windows=32).items():
         p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--z-loss", type=float, default=1e-4, help="Auxiliary log-partition penalty")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
     if min(args.steps, args.batch, args.accumulate, args.save_every, args.eval_every,
            args.eval_windows) < 1 or not 0 <= args.warmup < args.steps:
         p.error("Use positive counts and 0 <= warmup < steps")
+    if not 0 <= args.z_loss < 1:
+        p.error("Use a z-loss weight between 0 and 1")
     if not 0 < args.lr < 1:
         p.error("Use a learning rate between 0 and 1")
     with session(args) as (rt, data):

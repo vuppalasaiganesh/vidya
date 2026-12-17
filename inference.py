@@ -14,7 +14,7 @@ from tokenizers import Tokenizer
 
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
-from model import Vidya, rotate
+from model import Vidya, rope_tables, rotate
 
 
 class Kernel:
@@ -139,10 +139,7 @@ class Engine:
                 if weight.shape != spec.shape or weight.dtype != torch.float32:
                     raise ValueError("Invalid norm weight")
                 self.weights[key] = weight.to(self.device, dtype=torch.float16 if gpu else torch.float32)
-        h = c.width//c.heads
-        angles = torch.outer(torch.arange(c.context).float(),
-                             10000 ** (-torch.arange(0, h, 2).float()/h))
-        self.cos, self.sin = angles.cos().to(self.device), angles.sin().to(self.device)
+        self.cos, self.sin = (t.to(self.device) for t in rope_tables(c))
 
     @torch.inference_mode()
     def forward(self, ids, cache, start, features=False):
@@ -160,18 +157,20 @@ class Engine:
             qkv = w[p+"qkv.weight"](norm(x, p+"norm1.weight"))
             q, k, v = [part.view(len(ids), -1, h).transpose(0, 1)
                        for part in qkv.split([c.width, c.kv_heads*h, c.kv_heads*h], -1)]
+            if c.qk_norm:
+                q = F.rms_norm(q, (h,), w[p+"q_norm.weight"], 1e-6)
+                k = F.rms_norm(k, (h,), w[p+"k_norm.weight"], 1e-6)
             if i not in cache:
                 cache[i] = x.new_empty((2, c.kv_heads, c.context, h))
             keys, values = cache[i].unbind(0)
             keys[:, start:end] = rotate(k, cos, sin)
             values[:, start:end] = v
-            repeat = c.heads//c.kv_heads
             mask = None
             if len(ids) > 1:
                 mask = torch.arange(end, device=x.device)[None, :] <= torch.arange(start, end, device=x.device)[:, None]
             attn = F.scaled_dot_product_attention(
-                rotate(q, cos, sin), keys[:, :end].repeat_interleave(repeat, 0),
-                values[:, :end].repeat_interleave(repeat, 0), attn_mask=mask)
+                rotate(q, cos, sin), keys[:, :end], values[:, :end],
+                attn_mask=mask, enable_gqa=True)
             x = x + w[p+"out.weight"](attn.transpose(0, 1).reshape(len(ids), c.width))
             gate, up = w[p+"up.weight"](norm(x, p+"norm2.weight")).chunk(2, dim=-1)
             x = x + w[p+"down.weight"](F.silu(gate)*up)

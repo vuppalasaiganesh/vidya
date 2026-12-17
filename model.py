@@ -14,17 +14,35 @@ class Config:
     heads: int = 32
     kv_heads: int = 8
     hidden: int = 16384
-    context: int = 2048
+    context: int = 8192
+    rope_theta: float = 500000.0
+    qk_norm: bool = True
 
     def parameters(self):
         d = self.width
         kv = d * self.kv_heads // self.heads
-        return d * (self.vocab + 1 + self.layers * (2*d + 2*kv + 3*self.hidden + 2))
+        qk = 2 * (d // self.heads) if self.qk_norm else 0
+        return d * (self.vocab + 1 + self.layers * (2*d + 2*kv + 3*self.hidden + 2)) + self.layers * qk
 
 
 FULL = Config()
 PILOT = Config(vocab=4096, width=512, layers=8, heads=8,
-               kv_heads=2, hidden=1536, context=256)
+               kv_heads=2, hidden=1536, context=256, rope_theta=10000.0)
+
+
+def rope_tables(c, device=None):
+    """Rotary angles in float64 so long contexts with a large base stay accurate."""
+    h = c.width // c.heads
+    freq = c.rope_theta ** (-torch.arange(0, h, 2, device=device, dtype=torch.float64) / h)
+    angles = torch.outer(torch.arange(c.context, device=device, dtype=torch.float64), freq)
+    return angles.cos().float(), angles.sin().float()
+
+
+def param_groups(net, decay):
+    """Decay matrices only; RMSNorm gains are left undecayed."""
+    params = [p for p in net.parameters() if p.requires_grad]
+    return [dict(params=[p for p in params if p.ndim >= 2], weight_decay=decay),
+            dict(params=[p for p in params if p.ndim < 2], weight_decay=0.0)]
 
 
 def rotate(x, cos, sin):
@@ -44,18 +62,22 @@ class Block(nn.Module):
         self.out = nn.Linear(d, d, bias=False)
         self.up = nn.Linear(d, 2*c.hidden, bias=False)
         self.down = nn.Linear(c.hidden, d, bias=False)
+        if c.qk_norm:
+            # Per-head query/key RMSNorm keeps attention logits bounded at high learning rates.
+            self.q_norm = nn.RMSNorm(d // c.heads, eps=1e-6)
+            self.k_norm = nn.RMSNorm(d // c.heads, eps=1e-6)
 
     def forward(self, x, cos, sin):
         b, t, d = x.shape
         c = self.c
         parts = self.qkv(self.norm1(x)).split((d, self.k, self.k), -1)
         q, k, v = [p.view(b, t, -1, d//c.heads).transpose(1, 2) for p in parts]
+        if c.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
         cos, sin = cos.to(q.dtype), sin.to(q.dtype)
         q, k = rotate(q, cos, sin), rotate(k, cos, sin)
-        repeats = c.heads // c.kv_heads
-        attn = F.scaled_dot_product_attention(
-            q, k.repeat_interleave(repeats, 1), v.repeat_interleave(repeats, 1),
-            is_causal=True)
+        # Grouped heads share K/V inside the kernel instead of copying them per query head.
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         x = x + self.out(attn.transpose(1, 2).reshape(b, t, d))
         gate, value = self.up(self.norm2(x)).chunk(2, -1)
         return x + self.down(F.silu(gate) * value)
@@ -74,21 +96,17 @@ class Vidya(nn.Module):
 
     def reset_parameters(self):
         # Also rebuild nonpersistent RoPE buffers after FSDP meta materialization.
-        for p in self.parameters():
+        # Residual output projections are scaled by depth so the stream variance stays flat.
+        residual = 0.02 / (2 * self.c.layers) ** 0.5
+        for name, p in self.named_parameters():
             if p.ndim == 2:
-                nn.init.normal_(p, std=0.02)
+                nn.init.normal_(p, std=residual if name.endswith(("out.weight", "down.weight")) else 0.02)
             else:
                 nn.init.ones_(p)
         self.reset_rope()
 
     def reset_rope(self):
-        c = self.c
-        h = c.width // c.heads
-        device = self.tokens.weight.device
-        freq = 10000 ** (-torch.arange(0, h, 2, device=device).float() / h)
-        angles = torch.outer(torch.arange(c.context, device=device).float(), freq)
-        self.cos = angles.cos()
-        self.sin = angles.sin()
+        self.cos, self.sin = rope_tables(self.c, self.tokens.weight.device)
 
     def forward(self, ids):
         t = ids.shape[1]
