@@ -46,6 +46,7 @@ def train(args, rt, data):
     rt.emit(dict(plan=plan, dataset=data.id, start=start, profile=data.name,
                  torch_version=torch.__version__, tokens_per_step=per_step*data.cfg.context), log)
     net = rt.build(data, args.seed)
+    net.recompute = not args.no_recompute
     opt = torch.optim.AdamW(param_groups(net, 0.1), lr=args.lr, betas=(0.9, 0.95),
                             foreach=False)
     if args.resume:
