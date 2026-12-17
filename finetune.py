@@ -69,7 +69,10 @@ class Dialogues:
 
     def batch(self, split, indices, device):
         rows = [self.rows[split][idx] for idx in indices]
-        length = max(row.size(1) for row in rows)
+        # Round up to a multiple of 64 so the device sees a handful of shapes;
+        # one shape per batch makes the MPS allocator cache grow without bound.
+        longest = max(row.size(1) for row in rows)
+        length = min(-(-longest // 64) * 64, max(self.cfg.context, longest))
         x = torch.zeros((len(rows), length), dtype=torch.long)
         y = torch.full_like(x, -100)
         for i, row in enumerate(rows):
@@ -105,6 +108,7 @@ def run(args, rt, base):
     rt.emit(dict(plan=plan, start=start, profile=base.name, dataset=data.id,
                  parent=str(source)), log)
     net = rt.build(base, args.seed)
+    net.recompute = not args.no_recompute
     opt = torch.optim.AdamW(param_groups(net, 0.01), lr=args.lr, foreach=False)
     restore(source, net, opt if args.resume else None)
     for step in range(start+1, args.steps+1):

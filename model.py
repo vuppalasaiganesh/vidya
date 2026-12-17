@@ -90,6 +90,7 @@ class Vidya(nn.Module):
         self.tokens = nn.Embedding(c.vocab, c.width)
         self.blocks = nn.ModuleList(Block(c) for _ in range(c.layers))
         self.norm = nn.RMSNorm(c.width, eps=1e-5)
+        self.recompute = True  # activation checkpointing during training
         self.register_buffer("cos", None, persistent=False)
         self.register_buffer("sin", None, persistent=False)
         self.reset_parameters()
@@ -115,7 +116,7 @@ class Vidya(nn.Module):
         x = self.tokens(ids)
         for block in self.blocks:
             args = (x, self.cos[:t], self.sin[:t])
-            x = checkpoint(block, *args, use_reentrant=False) if self.training else block(*args)
+            x = checkpoint(block, *args, use_reentrant=False) if self.training and self.recompute else block(*args)
         return F.linear(self.norm(x), self.tokens.weight)
 
 

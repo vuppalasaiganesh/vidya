@@ -66,10 +66,16 @@ def session(args):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world > 1 and not torch.cuda.is_available():
         raise RuntimeError("Multi-process execution requires CUDA and NCCL")
+    choice = getattr(args, "device", "auto")
     device = torch.device("cpu")
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and choice in ("auto", "cuda"):
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
         torch.cuda.set_device(device)
+    elif torch.backends.mps.is_available() and choice in ("auto", "mps") and world == 1:
+        # Apple GPU for single-process pilots. Training stays in FP32 there.
+        device = torch.device("mps")
+    elif choice not in ("auto", "cpu"):
+        raise RuntimeError(f"Requested device {choice} is not available")
     if world > 1:
         dist.init_process_group("nccl", device_id=device)
     try:
@@ -92,6 +98,9 @@ def common(parser):
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--verify", action="store_true", help="Hash all shards on each worker")
     parser.add_argument("--allow-8b", action="store_true")
+    parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
+    parser.add_argument("--no-recompute", action="store_true",
+                        help="Keep activations instead of recomputing them; faster for small models")
 
 
 def save(rt, root, net, opt, metadata):

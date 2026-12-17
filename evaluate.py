@@ -14,7 +14,9 @@ def evaluate(rt, net, data, split, limit):
     net.eval()
     available = data.windows(split)
     count = min(available, limit) if limit else available
-    totals = torch.zeros(3, device=rt.device, dtype=torch.float64)
+    # MPS has no float64; window counts there are small enough for float32 sums.
+    totals = torch.zeros(3, device=rt.device,
+                         dtype=torch.float32 if rt.device.type == "mps" else torch.float64)
     # All ranks enter the same number of FSDP forward calls. Mask dummy rows.
     for start in range(0, count, rt.world):
         idx = start + rt.rank

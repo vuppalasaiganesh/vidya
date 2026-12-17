@@ -105,7 +105,10 @@ def main():
         tok = Tokenizer(models.BPE())
         tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tok.decoder = decoders.ByteLevel()
-        tok.train_from_iterator(itertools.islice(documents(db, "train"), a.bpe_docs),
+        # Read the sample on this thread: tokenizers may consume the iterator on a worker
+        # thread, and SQLite connections are bound to the thread that created them.
+        sample = list(itertools.islice(documents(db, "train"), a.bpe_docs))
+        tok.train_from_iterator(sample,
             trainers.BpeTrainer(vocab_size=cfg.vocab, special_tokens=["<eos>"],
                                 initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
         if tok.get_vocab_size() != cfg.vocab:
