@@ -17,6 +17,7 @@ from dialogue import Holdback, check as check_schema, parse_calls, tool_specs
 from inference import Engine, prompt_ids
 from artwork import Artist
 from feedback import forget, record
+from grounding import audit_answer
 from documents import pdf_pages
 from knowledge import Library
 from local_media import LocalMedia
@@ -182,7 +183,9 @@ class Handler(BaseHTTPRequestHandler):
             self.headers_for(200, mime)
             self.wfile.write(Path(__file__).with_name(file).read_bytes())
         elif self.path == "/media":
-            self.reply(dict(speech=bool(self.server.media.speech), vision=bool(self.server.media.vision)))
+            self.reply(dict(speech=bool(self.server.media.speech), vision=bool(self.server.media.vision),
+                            art=bool(self.server.artist.folder), research=self.server.online,
+                            workspace=self.server.workspace is not None, computer=self.server.computer))
         elif self.path == "/library":
             self.reply({"items": self.server.library.items()})
         elif self.path == "/health":
@@ -240,10 +243,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.lock.acquire(blocking=False):
             return self.error("Another task is in progress.", 429)
         try:
-            vectors = [engine.vector(t) for t in texts]
+            unique = {t: engine.vector(t) for t in dict.fromkeys(texts)}
+            vectors = [unique[t] for t in texts]
         finally:
             self.server.lock.release()
-        used = sum(min(len(engine.tok.encode(t).ids), 384, engine.cfg.context) for t in texts)
+        lengths = {t: min(len(engine.tok.encode(t).ids), 384, engine.cfg.context) for t in unique}
+        used = sum(lengths[t] for t in texts)
         data = [dict(object="embedding", index=i, embedding=(
                     base64.b64encode(v.tobytes()).decode() if fmt == "base64" else v.tolist()))
                 for i, v in enumerate(vectors)]
@@ -458,9 +463,9 @@ class Handler(BaseHTTPRequestHandler):
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
             explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
-            if not scoped and question and (any(local.values()) or explicit):
+            if not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")):
                 ids, evidence = enrich(self.server.engine, self.server.library,
-                                       body["messages"], local, event, self.server.online,
+                                       body["messages"], local, event, self.server.online, base_ids=ids,
                                        **extra["template"])
                 if explicit and not evidence:
                     raise ValueError("Too little context left for the tool result. Start a new chat.")
@@ -514,6 +519,12 @@ class Handler(BaseHTTPRequestHandler):
                 finish = "tool_calls"
             if errors:
                 meta["vidya_tool_errors"] = errors
+            if local["audit"] and content and not calls and not event.is_set():
+                report = audit_answer(content, evidence)
+                if stream:
+                    chunk({}, vidya_audit=report)
+                else:
+                    meta["vidya_audit"] = report
             usage = dict(prompt_tokens=len(ids), completion_tokens=count,
                          total_tokens=len(ids)+count)
             if stream:

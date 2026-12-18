@@ -42,6 +42,7 @@ function showEvidence(result) {
   if ($('evidence').hidden) return;
   const check=document.createElement('p');
   check.textContent=result.audit;
+  if (result.grounding) showAudit(box,result.grounding);
   box.append(check);
   result.sources.forEach((row,i)=>{
     const a=document.createElement('a'), text=document.createElement('p');
@@ -64,7 +65,7 @@ $('makeDraft').onclick=async()=>{
   if (!prompt || reportRun) return;
   if ($('reportEditor').value && !confirm('Replace the current draft if generation succeeds?')) return;
   const job=reportRun={};
-  const controls=['brief','makeDraft','reportEditor','documentsTab','researchTab','liveTab','reportType'];
+  const controls=['studioToChat','brief','makeDraft','reportEditor','documentsTab','researchTab','liveTab','reportType'];
   controls.forEach(id=>$(id).disabled=true);
   $('cancelDraft').hidden=false;
   studioStatus('Starting…');
@@ -251,3 +252,5 @@ $('liveMic').onclick=async()=>{
     if(job===live) { stopLive(); studioStatus(err.message); }
   }
 };
+
+$('studioToChat').onclick=()=>returnToChat(studioDialog,$('reportEditor').value);

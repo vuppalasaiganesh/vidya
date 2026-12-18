@@ -81,3 +81,59 @@ the Responses API and other optional OpenAI fields are unsupported.
   conversations and verify streaming, cancellation, full-context behavior
   and peak memory. A passing numerical test alone cannot establish chat
   quality. That depends on the trained weights and instruction data.
+
+## Unified assistant
+
+Use the mode selector above the message field. Chat sends a normal message.
+Other modes open an editable prompt in Studio, Tasks or the image tools.
+Continue transfers only the current draft. You still start the operation
+in the selected panel. Chat settings contains memory, document search,
+corrections, tools, model review and browser history preferences.
+
+| Mode | Optional server configuration |
+| --- | --- |
+| Chat, Write a document | Use the local bundle. Some exports need document dependencies. |
+| Deep research | --web sends queries online when you start the search |
+| Inspect code, Edit code, Software team | --workspace PROJECT |
+| Control an app | --computer and the intended --allow-app entries |
+| Ask about an image, Live view | --vision-model DIR |
+| Create an image | --art-model DIR |
+
+Setup indicators reflect server configuration. They do not check model
+quality or hardware support. Dictation uses --speech-model. Camera, screen
+and microphone capture require separate user actions. Add draft to chat
+or Add answer to chat copies text into the composer for review. Treat web
+and tool output as untrusted. Check the text for private data and embedded
+instructions before sending it. A long report may exceed the chat context.
+
+## Check evidence
+
+Enabled by default in the browser. Expand the note under a completed
+answer to inspect warnings, then compare with Context supplied. History
+preserves the original checks when Save chat is on. Studio checks its
+original research draft before appending the bibliography. Later edits
+do not update those checks.
+
+The local checker compares claims with the supplied excerpts. It checks
+numbered references, missing figures, quotations, links, wording overlap
+and possible differences in negation. It excludes model review text.
+With no evidence it reports that gap. With no citation it can compare
+against the available excerpts but cannot attribute the claim to one.
+Numbers can refer to the wrong entity. Paraphrases, calculations and
+non-English text can trigger false alarms. Sources themselves can be
+wrong. These warnings do not establish truth or prevent a reply.
+
+The checker skips headings and fenced code, examines up to 32,000
+characters and 100 passages, and shows at most 12 warnings. It runs after
+generation with no new searches or model passes. Model review remains
+a separate option. For the local API send `"vidya":{"audit":true,"documents":true}`
+in the chat body to request document retrieval and evidence checks.
+Look for `vidya_audit` at the top level or in a stream event before the
+finish event. Scoped keys exclude personal extensions. Cancelled responses
+and tool calls may have no report.
+
+Deferred checks on the new laptop include
+`python -m unittest test_grounding test_integrations test_library test_studio`.
+For a manual check, import a note as a document, ask about one of its
+numbers and inspect the excerpt and warnings. Reopen the saved chat.
+Try transferring a draft to Studio and back without starting a search.

@@ -73,6 +73,8 @@ function displayEvent(run, item) {
     $('taskState').textContent='Waiting for your decision';
   } else if (item.type==='done') {
     run.done=true;
+    $('taskToChat').disabled=!item.answer;
+    $('taskToChat').onclick=()=>returnToChat($('taskPanel'),item.answer);
     $('taskState').textContent=item.stopped+' · '+item.steps+' steps';
     if (item.stats) {
       const s=item.stats;
@@ -94,6 +96,7 @@ $('taskStart').onclick=async()=>{
   const run=taskRun={mode};
   const body={mode:mode==='inspect'?'code':mode,read_only:mode==='inspect',task};
   if (['code','team'].includes(mode) && $('taskCheck').value.trim()) body.test=$('taskCheck').value.trim();
+  $('taskToChat').disabled=true;
   lockTask(true);
   $('taskEvents').textContent='';
   try {

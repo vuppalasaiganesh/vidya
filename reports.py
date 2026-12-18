@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, urldefrag
 
 from public_web import lookup, read_page
 from research import check_citations, source_trust
+from grounding import audit_answer
 
 
 def complete(engine, instruction, text, event, budget=1000):
@@ -101,11 +102,14 @@ def investigate(engine, question, event, notify):
     if not sources:
         raise ValueError("Model context too small for the evidence. Use a longer-context bundle.")
     notify(f"Comparing {len(sources)} retrieved sources…")
-    draft = complete(engine, instruction, input_text, event, reserve)
+    from boost import split_thinking
+    _, draft = split_thinking(complete(engine, instruction, input_text, event, reserve))
+    if not draft and not event.is_set():
+        raise ValueError("No visible research draft was generated.")
     urls = [s["url"] for s in sources]
     audit = check_citations(draft, urls, {r["url"]: r["excerpt"] for r in sources})
     references = "\n".join(f"[{i}] {r['title']} — {r['url']}" for i, r in enumerate(sources, 1))
-    return dict(text=draft+"\n\n## Sources\n"+references, sources=sources, audit=audit)
+    return dict(text=draft+"\n\n## Sources\n"+references, sources=sources, audit=audit, grounding=audit_answer(draft, sources))
 
 
 def draft(engine, prompt, fmt, event):

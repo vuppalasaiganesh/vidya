@@ -10,6 +10,8 @@ Use [approved corrections](EXTRAS.md#improve-using-corrections) to teach Vidya a
 
 See [Local operations](OPERATIONS.md) for scheduled tasks, scoped API keys and model comparisons.
 
+Use the [unified assistant and evidence checks](CHAT.md#unified-assistant) to move between chat, research, media and tasks.
+
 Open **Studio** for [sampled live vision, deep research and document exports](STUDIO.md).
 
 Open **Tasks** in local chat for [code inspection, supervised desktop control and team workflows](AUTOMATION.md#tasks-in-local-chat).

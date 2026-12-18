@@ -71,3 +71,19 @@ dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 #evidence{padding:12px 0;overflow-wrap:anywhere}#sourceList a{color:var(--ink)}
 #studio textarea{resize:vertical;line-height:1.5}#studio section[hidden]{display:none}
 @media(max-width:860px){header{flex-wrap:wrap}#model{order:5;width:100%}}
+.modeBar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.modeBar select,.modeBar button{font:500 13px system-ui;color:var(--ink);padding:8px 12px;border-radius:12px;border:1px solid var(--line)}
+.modeBar select{background:#edf4ef;max-width:100%}
+.modeBar button{margin-left:auto}
+.modeBar input{width:auto;margin:0}
+.modeBar label{gap:6px}
+#modeHelp{font-size:13px;margin:0 0 12px}
+#settings{padding:12px 0 0;border-block:1px solid var(--line);margin-bottom:10px}
+#settings:not([hidden]){overflow:auto;max-height:24dvh}
+.audit{border-left:3px solid #91a59b;margin-top:8px;padding:10px 12px;border-radius:8px;background:#eff4ef}
+.audit.review,.audit.incomplete{background:#fff4de;color:#774416;border-color:#c4822c}
+.audit p{margin:6px 0;color:inherit;font-size:13px}
+.audit blockquote{margin:12px 0 2px;font-weight:600;white-space:pre-wrap}
+.audit summary{font-weight:600}
+:focus-visible{outline:2px solid #247569;outline-offset:3px}
+@media(max-width:620px){.modeBar{gap:6px}.modeBar select,.modeBar button{padding:7px 8px}.modeBar button{margin-left:0}footer{max-height:56dvh;overflow:auto}.mediaButtons{gap:4px}#intro{padding-top:24px}}

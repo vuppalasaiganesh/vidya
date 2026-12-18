@@ -73,7 +73,7 @@ def calculate(expression):
 
 
 def options(value):
-    keys = ("memory", "documents", "tools", "agent", "review", "ground", "corrections")
+    keys = ("memory", "documents", "tools", "agent", "review", "ground", "corrections", "audit")
     if (not isinstance(value, dict) or set(value) - set(keys)
             or any(type(v) is not bool for v in value.values())):
         raise ValueError("Invalid local chat options.")
@@ -119,7 +119,7 @@ def invoke(call, library, docs):
     raise ValueError("Unknown tool, unavailable document access or invalid argument.")
 
 
-def enrich(engine, library, messages, opts, event, online=False, **template):
+def enrich(engine, library, messages, opts, event, online=False, base_ids=None, **template):
     from boost import needs_facts
     from reasoning import agent, review
     question = messages[-1]["content"].strip()
@@ -131,7 +131,7 @@ def enrich(engine, library, messages, opts, event, online=False, **template):
             raise ValueError("Web disabled. Launch with --web to enable public research.")
         from public_web import research
         rows = research(command, argument.strip(), event)
-        return fit(engine, messages, rows, **template)
+        return fit(engine, messages, rows, base_ids=base_ids, **template)
     if command in ("/calc", "/compute", "/time", "/search"):
         if command == "/search" and not docs:
             raise ValueError("Enable Documents for /search.")
@@ -147,7 +147,7 @@ def enrich(engine, library, messages, opts, event, online=False, **template):
                 pass
     direct = command in ("/calc", "/compute", "/time", "/search")
     if direct:
-        return fit(engine, messages, rows, **template)
+        return fit(engine, messages, rows, base_ids=base_ids, **template)
     if opts.get("corrections"):
         from feedback import recall
         correction = recall(library, question)
@@ -173,13 +173,13 @@ def enrich(engine, library, messages, opts, event, online=False, **template):
         check = review(engine, messages, rows, event)
         if check:
             rows.append(check)
-    uncertain = factual and any(opts.values()) and not rows and not memories
-    return fit(engine, messages, rows, uncertain=uncertain, **template)
+    uncertain = factual and any(v for k,v in opts.items() if k != "audit") and not rows and not memories
+    return fit(engine, messages, rows, uncertain=uncertain, base_ids=base_ids, **template)
 
 
-def fit(engine, messages, rows, uncertain=False, **template):
+def fit(engine, messages, rows, uncertain=False, base_ids=None, **template):
     """Budget references using the actual tokenizer. Never truncate conversation turns."""
-    ids = prompt_ids(messages, engine.tok, **template)
+    ids = base_ids if base_ids is not None else prompt_ids(messages, engine.tok, **template)
     reserve = min(128, engine.cfg.context//4)
     ceiling = engine.cfg.context - reserve
     accepted = []
@@ -199,7 +199,7 @@ def fit(engine, messages, rows, uncertain=False, **template):
         if row["kind"] == "document":
             label += f" (page {row['page']}, part {row['part']})" if "page" in row else f" (part {row['part']})"
         sizes = (len(row["text"]),) if row["kind"] == "correction" else (480, 240, 120, 60)
-        for size in sizes:
+        for size in dict.fromkeys(min(len(row["text"]), n) for n in sizes):
             if row["kind"] not in ("document", "web", "review") and len(row["text"]) > size:
                 break
             excerpt = row["text"][:size]

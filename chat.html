@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vidya · Local chat</title>
+<title>Vidya · Personal assistant</title>
 <link rel="stylesheet" href="/chat.css">
 <script src="/chat.js" defer></script>
 <script src="/media.js" defer></script>
@@ -76,7 +76,7 @@
 <p id="taskHelp"></p>
 <textarea id="taskGoal" maxlength="4000" rows="3" placeholder="Describe the task" aria-label="Task"></textarea>
 <label id="taskCheckLabel" hidden>Check command <input id="taskCheck" placeholder="Optional test command"></label>
-<div class="actions"><button id="taskStart">Start task</button><button id="taskStop" disabled>Stop</button></div>
+<div class="actions"><button id="taskStart">Start task</button><button id="taskStop" disabled>Stop</button><button id="taskToChat" disabled>Add answer to chat</button></div>
 <p id="taskState" role="status"></p>
 <section id="requestBox" hidden>
 <strong>Review this action</strong><pre id="requestText"></pre>
@@ -96,7 +96,7 @@
 <textarea id="brief" aria-label="Brief or search queries" rows="3" maxlength="5000"></textarea>
 <button id="makeDraft">Generate draft</button>
 <button id="cancelDraft" hidden>Stop</button>
-<details id="evidence" hidden><summary>Source excerpts and citation checks</summary><div id="sourceList"></div></details>
+<details id="evidence" hidden><summary>Original draft checks and source excerpts</summary><div id="sourceList"></div></details>
 </section>
 <section id="studioLive" hidden>
 <p>Select a camera or screen to describe sampled frames locally. Only share content you want analyzed.</p>
@@ -111,24 +111,38 @@
 <p id="studioStatus" role="status"></p>
 <div class="studioRow"><input id="reportTitle" aria-label="Document title" maxlength="90" value="Vidya report">
 <select id="reportType" aria-label="File format"><option value="docx">Word</option><option value="pdf">PDF</option><option value="pptx">PowerPoint</option><option value="xlsx">Excel</option><option value="md">Markdown</option></select>
-<button id="downloadReport">Download</button></div>
+<button id="downloadReport">Download</button><button id="studioToChat">Add draft to chat</button></div>
 <textarea id="reportEditor" aria-label="Editable draft" rows="9" maxlength="60000" placeholder="Edit the draft here. Use ## headings, - bullets or a pipe table."></textarea>
 </dialog>
 <main>
 <section id="intro">
 <div class="mark" aria-hidden="true">✳</div>
 <h1>What’s on your mind?</h1>
-<p>Chat privately on this computer.</p>
+<p>Start with a question or choose a tool below.</p>
 <div id="ideas">
-<button>Explain a concept simply</button>
-<button>Help me outline a project</button>
-<button>Review a piece of code</button>
+<button data-mode="draft">Write a document</button>
+<button data-mode="research">Research a topic</button>
+<button data-mode="inspect">Inspect code</button>
+<button data-mode="live">Use live view</button>
 </div>
 </section>
 <section id="thread" aria-label="Conversation"></section>
 </main>
 <footer>
 <form>
+<div class="modeBar">
+<select id="mode" aria-label="Assistant mode">
+<option value="chat">Chat</option><option value="research">Deep research</option>
+<option value="draft">Write a document</option><option value="inspect">Inspect code</option>
+<option value="code">Edit code</option><option value="team">Software team</option>
+<option value="computer">Control an app</option><option value="art">Create an image</option>
+<option value="photo">Ask about an image</option><option value="live">Live view</option>
+</select>
+<label><input type="checkbox" id="audit" checked>Check evidence</label>
+<button type="button" id="settingsToggle" aria-expanded="false" aria-controls="settings">Chat settings</button>
+</div>
+<p id="modeHelp" hidden></p>
+<div id="settings" hidden>
 <div class="options">
 <label><input type="checkbox" id="persist" checked>Save chat</label>
 <label><input type="checkbox" id="corrections">Corrections</label>
@@ -136,8 +150,9 @@
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>
 <label><input type="checkbox" id="agent">Agent</label>
-<label><input type="checkbox" id="review">Check answer</label>
+<label><input type="checkbox" id="review">Model review</label>
 <details><summary>Commands</summary>With --web, /web query searches, /read https://… reads a page and /research query also visits up to two results. These commands go online. Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
+</div>
 </div>
 <div class="mediaButtons">
 <button type="button" id="dictate" disabled>Dictate</button>

@@ -168,6 +168,18 @@ class ServerChecks(unittest.TestCase):
     def chat(self, **kw):
         return dict(model=self.engine.name, messages=[dict(role="user", content="Weather in Pune?")], **kw)
 
+    def test_claim_warnings_match_stream_and_json(self):
+        self.server.library.save("document", "Weather", "Pune recorded 25 degrees.")
+        self.engine.script = ["Pune recorded 35 degrees [1]."]
+        body = self.chat(vidya=dict(documents=True, audit=True))
+        path = "/v1/chat/completions"
+        report = self.post(path, body)["vidya_audit"]
+        self.assertEqual(report["flagged"], 1)
+        raw = self.post(path, dict(body, stream=True), raw=True)
+        events = [json.loads(line[6:]) for line in raw.split("\n\n") if line.startswith("data: {")]
+        self.assertEqual([x["vidya_audit"] for x in events if "vidya_audit" in x], [report])
+        self.assertNotIn("vidya_audit", self.post(path, self.chat()))
+
     def test_tool_call_response(self):
         self.engine.script = ['<tool_call>{"name":"get_weather",', '"arguments":{"city":"Pune"}}</tool_call>']
         out = self.post("/v1/chat/completions", self.chat(tools=WEATHER))

@@ -4,6 +4,7 @@ const main = document.querySelector('main');
 const form = document.querySelector('form');
 const hint = 'Chats are saved in this browser. Open History to resume.';
 let historyRows = [], model, active = null;
+let capabilities = {speech:false, vision:false};
 
 function message(role, text) {
   $('intro').hidden = true;
@@ -59,7 +60,7 @@ function message(role, text) {
 }
 
 function busy(on) {
-  for (const key of ['memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
+  for (const key of ['mode','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -81,7 +82,7 @@ async function stream(job, messages, reply) {
   const response = await post('/v1/chat/completions', {
     model: model.id, messages:messages.map(({role,content})=>({role,content})), temperature: Number($('temp').value), stream: true,
     max_tokens: Math.min(512, model.context),
-    vidya: {corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
+    vidya: {audit:$('audit').checked, corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
   });
   if (!response.ok) throw Error((await response.json()).error.message);
   const reader = job.reader = response.body.getReader();
@@ -103,11 +104,16 @@ async function stream(job, messages, reply) {
         if (job.stopped) void cancel(job);
       }
       if (part.vidya_sources) { job.sources = part.vidya_sources; showSources(reply, job.sources); }
+      if (part.vidya_audit) {
+        job.audit = part.vidya_audit;
+        showAudit(reply.parentElement,job.audit);
+      }
       const choice = part.choices[0];
       if (choice.finish_reason) job.reason = choice.finish_reason;
       if (choice.delta.content) {
         const follow = main.scrollHeight-main.scrollTop-main.clientHeight < 90;
-        reply.append(document.createTextNode(choice.delta.content));
+        if (!reply.firstChild) reply.append(document.createTextNode(''));
+        reply.firstChild.appendData(choice.delta.content);
         if (follow) main.scrollTop = main.scrollHeight;
       }
     }
@@ -120,7 +126,9 @@ form.onsubmit = async event => {
   if (mediaBusy) return;
   stopReading();
   const content = $('input').value.trim();
-  if (!content || !model) return;
+  if (!model) return;
+  if ($('mode').value !== 'chat') return routeDraft($('mode').value,content);
+  if (!content) return;
   const job = active = {stopped:false};
   const messages = [...historyRows, {role:'user', content}];
   const question = message('user',content);
@@ -131,9 +139,10 @@ form.onsubmit = async event => {
   try {
     await stream(job,messages,reply);
     if (!reply.textContent.trim()) throw Error(job.stopped ? 'Stopped.' : 'No text returned. Try another prompt.');
-    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources}];
+    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
       job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
+    if (job.audit?.flagged) $('status').textContent+=' Review the evidence warnings.';
     if ($('aloud').checked && !job.stopped) {
       try { playReply(reply.textContent,reply.parentElement.querySelector('.readReply')); }
       catch { $('status').textContent = 'Local speech playback unavailable.'; }
@@ -168,20 +177,118 @@ $('clear').onclick = () => {
   $('thread').replaceChildren();
   $('intro').hidden = false;
   $('input').value = '';
+  chooseMode('chat');
   $('status').textContent = historyHint();
   $('input').focus();
 };
+function showAudit(container, report) {
+  const panel=document.createElement('details'), title=document.createElement('summary');
+  panel.className='audit '+report.state;
+  title.textContent=({
+    no_evidence:'No supporting evidence supplied',
+    incomplete:'Evidence check incomplete',
+    review:'Review '+report.flagged+' flagged passage'+(report.flagged===1?'':'s'),
+    no_flags:'No obvious mismatches detected'
+  })[report.state];
+  panel.append(title);
+  panel.setAttribute('aria-label','Evidence review');
+  const note=document.createElement('p');
+  note.textContent=report.sources+' references · '+report.sentences+' passages checked. '+
+    'Text matching can miss errors and flag correct paraphrases.'+
+    (report.truncated?' Only part of the reply was checked.':'')+
+    (report.flagged>report.issues.length?' Showing the first 12 warnings.':'');
+  panel.append(note);
+  for (const issue of report.issues) {
+    const claim=document.createElement('blockquote'), reason=document.createElement('div');
+    claim.textContent=issue.claim;
+    reason.textContent=issue.reasons.join(' · ');
+    panel.append(claim,reason);
+  }
+  container.append(panel);
+}
+
+const destinations={
+  research:['brief','Review search queries before sending them online. Requires --web.'],
+  draft:['brief','Review your brief, choose a format and edit the result in Studio.'],
+  live:['liveQuestion','Review a question before sharing a camera or screen. Requires --vision-model.'],
+  art:['artPrompt','Review your prompt before local image generation. Requires --art-model.'],
+  photo:['photoQuestion','Choose an image for local analysis. Requires --vision-model.'],
+  inspect:['taskGoal','Review a read-only inspection task. Requires --workspace.'],
+  code:['taskGoal','Review a coding task and optional test command. Requires --workspace.'],
+  team:['taskGoal','Review a team task and its checks. Requires --workspace.'],
+  computer:['taskGoal','Review a desktop task before starting. Requires --computer.']
+};
+function unavailable(mode) {
+  const flag={research:'research',inspect:'workspace',code:'workspace',team:'workspace',
+    computer:'computer',photo:'vision',art:'art',live:'vision'}[mode];
+  return flag && capabilities[flag]===false;
+}
+function chooseMode(mode) {
+  $('mode').value=mode;
+  $('modeHelp').hidden=mode==='chat';
+  $('modeHelp').textContent=(unavailable(mode)?'Not configured. ':'')+(destinations[mode]?.[1] || '');
+  $('input').placeholder=mode==='chat'?'Message Vidya…':'Describe what you need…';
+  $('send').textContent=mode==='chat'?'Send ↑':'Continue →';
+  $('audit').disabled=mode!=='chat';
+  $('input').focus();
+}
+$('mode').onchange=()=>chooseMode($('mode').value);
+$('settingsToggle').onclick=()=>{
+  $('settings').hidden=!$('settings').hidden;
+  $('settingsToggle').setAttribute('aria-expanded',String(!$('settings').hidden));
+};
 for (const button of document.querySelectorAll('#ideas button')) {
-  button.onclick = () => {
-    $('input').value = button.textContent + ' — ';
-    $('input').focus();
-  };
+  button.onclick=()=>{if (!active && !mediaBusy) chooseMode(button.dataset.mode);};
+}
+function routeDraft(mode,text) {
+  if (active || mediaBusy || taskRun || reportRun) return;
+  if (unavailable(mode)) {
+    $('status').textContent='Enable the required option when starting chat.py. Your draft is still here.';
+    return;
+  }
+  const [field]=destinations[mode], target=$(field);
+  if (text.length>target.maxLength) {
+    $('status').textContent='Shorten the draft to '+target.maxLength+' characters for this tool.';
+    return;
+  }
+  const previous=field==='brief'?target.dataset[mode]:target.value;
+  if (text && previous && text!==previous && !confirm('Replace the previous text in this tool?')) return;
+  let dialog;
+  if (field==='taskGoal') {
+    $('taskMode').value=mode;
+    $('tasks').click();
+    dialog=$('taskPanel');
+  } else if (mode==='art' || mode==='photo') {
+    $(mode==='art'?'artButton':'imageButton').click();
+    dialog=$(mode==='art'?'artBox':'photo');
+  } else {
+    openStudio();
+    chooseStudio(mode);
+    dialog=$('studio');
+  }
+  if (!dialog.open) return;
+  if (text) {
+    target.value=text;
+    target.dispatchEvent(new Event('input'));
+    $('input').value='';
+  }
+  chooseMode('chat');
+  target.focus();
+}
+function returnToChat(dialog, text) {
+  if (!text.trim() || active || mediaBusy || taskRun || reportRun) return;
+  if (/^\s*\//.test(text)) text='Imported text\n'+text;
+  try { appendDraft(text); }
+  catch (err) { alert(err.message); return; }
+  dialog.close();
+  chooseMode('chat');
+  $('status').textContent='Review the imported text before sending.';
 }
 fetch('/v1/models').then(r => r.json()).then(({data}) => {
   model = data[0];
   $('model').textContent = model.id+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
   busy(false);
-  $('input').focus();
+  chooseMode($('mode').value);
 }).catch(() => $('status').textContent = 'Unable to connect to the local model.');
 
 function showSources(reply, sources) {
@@ -346,6 +453,7 @@ function displayArchive() {
       for (const turn of historyRows) {
         const content = message(turn.role,turn.content);
         if (turn.sources) showSources(content,turn.sources);
+        if (turn.audit) showAudit(content.parentElement,turn.audit);
       }
       $('archive').close();
       main.scrollTop = main.scrollHeight;

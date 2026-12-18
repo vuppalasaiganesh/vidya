@@ -1,7 +1,6 @@
 'use strict';
 // Loaded after chat.js. Raw media is transient and never enters the history store.
 let mediaBusy = false, recording = null, playback = null;
-let capabilities = {speech:false, vision:false};
 const synth = window.speechSynthesis;
 
 function stopReading() {
@@ -210,5 +209,9 @@ $('include').onclick = () => {
 };
 fetch('/media').then(r=>r.json()).then(flags=>{
   capabilities = flags;
+  for (const option of $('mode').options) {
+    if (unavailable(option.value)) option.textContent+=' · Setup needed';
+  }
+  if (!active && $('mode').value!=='chat') chooseMode($('mode').value);
   $('dictate').disabled = $('imageButton').disabled = false;
 }).catch(()=>{$('status').textContent='Local media settings unavailable.';});
