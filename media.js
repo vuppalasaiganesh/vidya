@@ -45,7 +45,7 @@ synth?.getVoices();
 
 async function sendMedia(route, bytes, liveMode=false) {
   const response = await fetch((liveMode?'/live/':'/media/')+route, {
-    method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:bytes
+    method:'POST', headers:{...projectHeaders(),'Content-Type':'application/octet-stream'}, body:bytes
   });
   const result = await response.json();
   if (!response.ok) throw Error(result.error.message);

@@ -98,7 +98,7 @@ const conversationUI = (() => {
   function cancelGeneration(s) {
     s.epoch++;
     s.pending=null;
-    if (s.runID) fetch('/cancel',{method:'POST',headers:{'Content-Type':'application/json'},
+    if (s.runID) fetch('/cancel',{method:'POST',headers:{...projectHeaders(),'Content-Type':'application/json'},
       body:JSON.stringify({id:s.runID}),keepalive:true}).catch(()=>{});
     silence(s);
   }

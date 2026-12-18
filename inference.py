@@ -42,6 +42,10 @@ class Kernel:
         out = torch.empty((*x.shape[:-1], n), dtype=torch.float32, device="cpu")
         args = (x.data_ptr(), codes.data_ptr(), scales.data_ptr(), out.data_ptr(),
                 x.numel()//k, n, k)
+        if self.threads == 1 or n <= 16:
+            # Tiny router projections cost less than starting several worker jobs.
+            self.fn(*args, 0, n, bits)
+            return out
         chunk = (n+self.threads-1)//self.threads
         jobs = [self.pool.submit(self.fn, *args, r, min(n, r+chunk), bits)
                 for r in range(0, n, chunk)]
@@ -103,7 +107,7 @@ class PromptCache:
 
 
 class Engine:
-    def __init__(self, root, threads=4, device="cpu", dense=False):
+    def __init__(self, root, threads=4, device="cpu", dense=False, *, prefill=None, expand_mb=0):
         root = Path(root)
         info = json.loads((root / "bundle.json").read_text())
         self.profile, self.mode = info["profile"], info["precision"]
@@ -123,6 +127,13 @@ class Engine:
         self.device = select_device(device)
         self.fingerprint = hashlib.sha256((root / "bundle.json").read_bytes()).hexdigest()
         gpu = self.device.type != "cpu"
+        self.prefill = (128 if gpu else 32) if prefill is None else prefill
+        if type(self.prefill) is not int or not 1 <= self.prefill <= 512:
+            raise ValueError("Choose a prefill batch between 1 and 512")
+        if type(expand_mb) is not int or expand_mb < 0 or (expand_mb and (not gpu or dense)):
+            raise ValueError("Use a nonnegative expansion budget with packed GPU inference")
+        remaining = expand_mb * 1024**2
+        self.expanded_bytes = 0
         if dense and not gpu:
             raise ValueError("Expanded GPU weights require CUDA or MPS.")
         self.kernel = None if gpu else Kernel(threads)
@@ -140,7 +151,13 @@ class Engine:
             parts = load_file(str(file), device="cpu")
             if spec.ndim == 2:
                 matrix = Matrix(parts, spec.shape, self.mode, self.kernel)
-                self.weights[key] = AcceleratorMatrix(matrix, self.device, dense) if gpu else matrix
+                # Favor always-used projections over sparsely activated expert weights.
+                cost = 2 * spec.numel()
+                expand = dense or (cost <= remaining and ".experts." not in key)
+                if expand:
+                    self.expanded_bytes += cost
+                    remaining -= cost
+                self.weights[key] = AcceleratorMatrix(matrix, self.device, expand) if gpu else matrix
             else:
                 weight = parts["weight"]
                 if weight.shape != spec.shape or weight.dtype != torch.float32:
@@ -160,7 +177,7 @@ class Engine:
         cos, sin = self.cos[start:end].to(x.dtype), self.sin[start:end].to(x.dtype)
         # Every layer attends to the same positions. A single token sees the entire prefix.
         mask = None
-        if len(ids) > 1:
+        if len(ids) > 1 and start:
             positions = torch.arange(end, device=x.device)
             mask = positions[None, :] <= positions[start:, None]
 
@@ -185,7 +202,7 @@ class Engine:
             values[:, start:end] = v
             attn = F.scaled_dot_product_attention(
                 rotate(q, cos, sin), keys[:, :end], values[:, :end],
-                attn_mask=mask, enable_gqa=True)
+                attn_mask=mask, is_causal=(start == 0 and len(ids) > 1), enable_gqa=True)
             x = x + w[p+"out.weight"](attn.transpose(0, 1).reshape(len(ids), c.width))
             y = norm(x, p+"norm2.weight")
             def project(prefix, inputs):
@@ -193,7 +210,7 @@ class Engine:
                 return w[prefix+"down.weight"](F.silu(gate)*up)
             if c.experts > 1:
                 delta, _ = route(y, w[p+"router.weight"](y), c.top_k,
-                                 lambda j, z: project(f"{p}experts.{j}.", z), False)
+                                 lambda j, z: project(f"{p}experts.{j}.", z), False, c.route_mass)
                 x = x + delta
             else:
                 x = x + project(p, y)
@@ -223,12 +240,15 @@ class Engine:
                                       logits[idx] * repetition_penalty)
         if not temperature:
             return logits.argmax().item()
-        probs = (logits.float()/temperature).softmax(0).cpu()
+        probs = (logits.float()/temperature).softmax(0)
+        # CPU generator for repeatable seeded requests. Keep unseeded CUDA sampling local.
+        if generator is not None or probs.device.type != "cuda":
+            probs = probs.cpu()
         if top_p < 1:
             # Nucleus sampling: keep the smallest set of tokens whose mass reaches top_p.
             ranked, order = probs.sort(descending=True)
             keep = ranked.cumsum(0) - ranked < top_p
-            probs = torch.zeros_like(probs).scatter(0, order[keep], ranked[keep])
+            probs = torch.zeros_like(probs).scatter(0, order, ranked.masked_fill(~keep, 0))
         return torch.multinomial(probs, 1, generator=generator).item()
 
     def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0, prompt_cache=None):
@@ -241,11 +261,12 @@ class Engine:
         if prompt_cache is not None:
             cache, offset, capacity = prompt_cache.begin(self, ids, capacity)
         generator = None if seed is None else torch.Generator().manual_seed(seed)
-        for start in range(offset, len(ids), 32):
+        batch = getattr(self, "prefill", 32)
+        for start in range(offset, len(ids), batch):
             if cancelled.is_set():
                 return
-            logits = self.forward(ids[start:start+32], cache, start, capacity=capacity,
-                                  project_logits=start+32 >= len(ids))
+            logits = self.forward(ids[start:start+batch], cache, start, capacity=capacity,
+                                  project_logits=start+batch >= len(ids))
         if prompt_cache is not None and cache is prompt_cache.layers:
             prompt_cache.ready = True
         for i in range(maximum):

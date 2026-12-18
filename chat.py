@@ -168,6 +168,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def local(self):
+        project = getattr(self.server, "project", None)
+        if self.command == "POST" or self.path == "/library":
+            if self.headers.get("X-Vidya-Project", "") != (project.key if project else ""):
+                self.error("Project changed. Reload Vidya before continuing.", 409)
+                return False
         if getattr(self.server, "scoped_keys", False):
             from access import authorize
             try:
@@ -240,8 +245,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(dict(ok=True, model=engine.name, device=engine.device.type,
                             busy=self.server.lock.locked()))
         elif self.path == "/v1/models":
+            project = getattr(self.server, "project", None)
             self.reply(dict(object="list", data=[dict(id=engine.name, object="model",
                 owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context,
+                project=project.name if project else None, project_key=project.key if project else "",
+                exchange=bool(project and project.exchange), prefill=getattr(engine, "prefill", 32),
+                expanded_bytes=getattr(engine, "expanded_bytes", 0),
                 device=engine.device.type, semantic=self.server.library.encoder is not None)]))
         else:
             self.error("Unknown route", 404)
@@ -419,12 +428,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("Use application/json.", 415)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            cap = {"/library/save": 6_100_000, "/v1/embeddings": 1_100_000}.get(self.path, 262144)
+            cap = {"/project/exchange": 750_000, "/library/save": 6_100_000, "/v1/embeddings": 1_100_000}.get(self.path, 262144)
             if not 0 < length <= cap:
                 return self.error(f"Request must be 1–{cap} bytes.", 413)
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 return self.error("Expected JSON object.")
+            if self.path == "/project/exchange":
+                project = getattr(self.server, "project", None)
+                if not project or not project.exchange or self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self.error("Local project exchange is disabled.", 403)
+                try:
+                    return self.reply(project.transfer(body))
+                except FileExistsError:
+                    return self.error("Choose a new filename. Existing files are preserved.", 409)
+                except (OSError, UnicodeError):
+                    return self.error("Unable to transfer that file. Check its name, permissions and UTF-8 encoding.")
             if self.path == "/live/reply":
                 from live_session import serve
                 return serve(self, body)
@@ -749,6 +768,10 @@ if __name__ == "__main__":
                    help="Private library directory outside the checkout")
     p.add_argument("--device", choices=["auto","cpu","mps","cuda"], default="auto")
     p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
+    p.add_argument("--project", help="Named local project with separate memory, history and logs")
+    p.add_argument("--exchange", type=Path, help="Existing dedicated folder for explicit Studio file handoffs")
+    p.add_argument("--prefill", type=int, help="Prompt batch size in tokens (1-512)")
+    p.add_argument("--expand-mb", type=int, default=0, help="MiB budget for selected expanded GPU weights")
     p.add_argument("--semantic", action="store_true", help="Index documents and saved memories with local Vidya vectors")
     p.add_argument("--speech-model", type=Path, help="Local faster-whisper model folder")
     p.add_argument("--vision-model", type=Path, help="Local SmolVLM instruction model folder")
@@ -768,12 +791,27 @@ if __name__ == "__main__":
         p.error("--compute requires a loopback host")
     if args.agent_auto and (args.host not in ("127.0.0.1", "localhost") or not args.api_key):
         p.error("--agent-auto requires a loopback host and API key")
+    project = None
+    if args.exchange and not args.project:
+        p.error("--exchange requires a named project")
+    if args.project:
+        if args.host not in ("127.0.0.1", "localhost") or args.scoped_keys:
+            p.error("Named projects require a personal loopback server")
+        from projects import Project
+        try:
+            project = Project(args.project, args.storage,
+                              args.workspace.expanduser().resolve() if args.workspace else None, args.exchange)
+        except (ValueError, OSError) as exc:
+            p.error(str(exc))
+        args.storage = project.storage
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
-    engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
+    engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu,
+                    prefill=args.prefill, expand_mb=args.expand_mb)
     if args.host not in ("127.0.0.1", "localhost") and not args.api_key:
         raise SystemExit("Binding to a non-loopback host requires --api-key or VIDYA_API_KEY.")
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        server.project = project
         server.scoped_keys = args.scoped_keys
         server.api_key = args.api_key
         server.online = args.web

@@ -155,7 +155,7 @@ def _step_cached(net, x, cache, start):
         x = x + block.out(attn.transpose(1, 2).reshape(b, t, d))
         if c.experts > 1:
             y = block.norm2(x)
-            update, _ = route(y, block.router(y), c.top_k, lambda j, z: block.experts[j](z), False)
+            update, _ = route(y, block.router(y), c.top_k, lambda j, z: block.experts[j](z), False, c.route_mass)
             x = x + update
         else:
             gate, value = block.up(block.norm2(x)).chunk(2, -1)

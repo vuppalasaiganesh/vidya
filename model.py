@@ -21,6 +21,7 @@ class Config:
     # Dense checkpoints retain their original serialized dataclass fields.
     experts = 1
     top_k = 1
+    route_mass = None
     tied = True  # output head shares the embedding matrix
     norm_eps = 1e-5
 
@@ -42,6 +43,17 @@ class Mixture(Config):
     def __post_init__(self):
         if not 2 <= self.top_k <= self.experts or self.hidden % 64:
             raise ValueError("Invalid expert configuration")
+
+
+@dataclass(frozen=True)
+class AdaptiveMixture(Mixture):
+    """Use the shortest ranked prefix reaching route_mass, up to top_k."""
+    route_mass: float = .85
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not 0 < self.route_mass <= 1:
+            raise ValueError("Invalid expert probability threshold")
 
 
 @dataclass(frozen=True)
@@ -92,12 +104,30 @@ def rotate(x, cos, sin):
     return torch.cat((a*cos - b*sin, b*cos + a*sin), -1)
 
 
-def route(inputs, logits, k, expert, training):
-    """Combine selected expert outputs without dropping tokens."""
+def route(inputs, logits, k, expert, training, mass=None):
+    """Cap fan-out while keeping at least the highest scoring expert per token."""
     x = inputs.reshape(-1, inputs.size(-1))
-    scores = logits.flatten(0, -2).float()
+    scores = logits.reshape(-1, logits.size(-1)).float()
     values, indices = scores.topk(k, dim=-1)
-    weights = values.softmax(-1).to(x.dtype)
+    probs = scores.softmax(-1) if training or mass is not None else None
+    if mass is not None:
+        ranked = probs.gather(-1, indices)
+        keep = F.pad(ranked.cumsum(-1)[:, :-1], (1, 0)) < mass
+        values = values.masked_fill(~keep, -torch.inf)
+        indices = indices.masked_fill(~keep, -1)
+    weights = values.softmax(-1)
+    if training and mass is not None:
+        # A normalized single branch has zero task gradient. Use a straight-through
+        # estimator for its gate while preserving unit weight in the forward pass.
+        single = keep.sum(-1, keepdim=True) == 1
+        gate = ranked[:, :1]
+        weights = weights * torch.where(single, 1 + (gate - gate.detach()), 1.)
+    weights = weights.to(x.dtype)
+    # A single host transfer for the whole dispatch list during autoregressive decoding.
+    if not training and x.size(0) == 1:
+        parts = [expert(number, x).to(x.dtype) * weights[0, slot]
+                 for slot, number in enumerate(indices[0].tolist()) if number >= 0]
+        return sum(parts).view_as(inputs), None
     result = torch.zeros_like(x)
     for number in range(scores.size(-1)):
         tokens, slots = (indices == number).nonzero(as_tuple=True)
@@ -108,8 +138,12 @@ def route(inputs, logits, k, expert, training):
         result = result.index_add(0, tokens, out.to(x.dtype) * weights[tokens, slots, None])
     balance = None
     if training:
-        load = F.one_hot(indices, scores.size(-1)).float().mean((0, 1))
-        balance = scores.size(-1) * (load * scores.softmax(-1).mean(0)).sum()
+        # Count actual assignments without materializing tokens × k × experts.
+        counts = scores.new_zeros(scores.size(-1)+1)
+        flat = indices.flatten() + 1
+        counts.scatter_add_(0, flat, torch.ones_like(flat, dtype=scores.dtype))
+        load = counts[1:] / counts[1:].sum().clamp_min(1)
+        balance = scores.size(-1) * (load * probs.mean(0)).sum()
     return result.view_as(inputs), balance
 
 
@@ -160,7 +194,7 @@ class Block(nn.Module):
         if c.experts > 1:
             y = self.norm2(x)
             update, aux = route(y, self.router(y), c.top_k,
-                                lambda i, z: self.experts[i](z), self.training)
+                                lambda i, z: self.experts[i](z), self.training, c.route_mass)
             return x + update, aux
         gate, value = self.up(self.norm2(x)).chunk(2, -1)
         return x + self.down(F.silu(gate) * value)

@@ -205,6 +205,18 @@ class ServerChecks(unittest.TestCase):
                 self.post(path, self.chat(vidya=invalid))
             self.assertEqual(error.exception.code, 400)
 
+    def test_project_binding(self):
+        from projects import Project
+        project = self.server.project = Project("demo", self.server.library.path.parent)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.post("/v1/chat/completions", self.chat())
+        self.assertEqual(error.exception.code, 409)
+        request = urllib.request.Request(self.base + "/v1/chat/completions",
+            json.dumps(self.chat()).encode(), headers={"Content-Type": "application/json",
+                                                       "X-Vidya-Project": project.key})
+        with urllib.request.urlopen(request) as reply:
+            self.assertEqual(json.load(reply)["choices"][0]["message"]["content"], "Hello")
+
     def test_live_isolation(self):
         self.engine.script = ["<think>private draft</think>Visible reply."]
         with unittest.mock.patch("live_session.STOP_FILE") as stop:

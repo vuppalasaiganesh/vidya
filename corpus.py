@@ -9,7 +9,7 @@ import random
 import numpy as np
 import torch
 
-from model import BASE, FULL, OPEN, PILOT, SMALL, Mixture
+from model import BASE, FULL, OPEN, PILOT, SMALL, Mixture, AdaptiveMixture
 from dataclasses import asdict, replace
 
 CONFIGS = {"pilot": PILOT, "small": SMALL, "base": BASE, "8b": FULL}
@@ -19,6 +19,10 @@ for name, base, length in (("pilot", PILOT, 1024), ("small", SMALL, 4096), ("bas
     CONFIGS[name+"-long"] = extended
     for suffix, cfg in (("-moe", base), ("-moe-long", extended)):
         CONFIGS[name+suffix] = Mixture(**dict(asdict(cfg), hidden=cfg.hidden//4))
+
+        count = 8 if cfg.hidden % 512 == 0 else 4
+        CONFIGS[name+suffix.replace("-moe", "-adaptive")] = AdaptiveMixture(
+            **dict(asdict(cfg), hidden=cfg.hidden//count), experts=count, top_k=3)
 
 CONFIGS.update(OPEN)  # imported open weights; fine-tuned with adapters, never pretrained here
 

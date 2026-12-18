@@ -114,6 +114,14 @@
 <div class="studioRow"><input id="reportTitle" aria-label="Document title" maxlength="90" value="Vidya report">
 <select id="reportType" aria-label="File format"><option value="docx">Word</option><option value="pdf">PDF</option><option value="pptx">PowerPoint</option><option value="xlsx">Excel</option><option value="md">Markdown</option></select>
 <button id="downloadReport">Download</button><button id="studioToChat">Add draft to chat</button></div>
+<details id="projectFiles" hidden>
+<summary>Exchange drafts with other apps</summary>
+<p>Review imported text before using it. Anyone with access to the shared folder can read exported drafts.</p>
+<div class="studioRow"><button id="listDrafts">Refresh files</button>
+<select id="draftFiles" aria-label="Project files"></select><button id="openDraft">Open in editor</button></div>
+<div class="studioRow"><input id="draftName" maxlength="85" placeholder="Notes.md" aria-label="New filename">
+<button id="saveDraft">Create new file</button></div>
+</details>
 <textarea id="reportEditor" aria-label="Editable draft" rows="9" maxlength="60000" placeholder="Edit the draft here. Use ## headings, - bullets or a pipe table."></textarea>
 </dialog>
 <dialog id="conversation" aria-labelledby="voiceHeading">

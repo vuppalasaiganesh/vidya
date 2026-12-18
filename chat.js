@@ -93,8 +93,11 @@ function busy(on) {
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
 }
+function projectHeaders() {
+  return model?.project_key ? {'X-Vidya-Project':model.project_key} : {};
+}
 const post = (path, body) => fetch(path, {
-  method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  method: 'POST', headers: {...projectHeaders(),'Content-Type': 'application/json'}, body: JSON.stringify(body)
 });
 async function cancel(job) {
   job.stopped = true;
@@ -185,6 +188,7 @@ async function stream(job, messages, reply) {
       const choice = part.choices[0];
       if (choice.finish_reason) job.reason = choice.finish_reason;
       if (choice.delta.content) {
+        job.first ??= performance.now();
         const follow = main.scrollHeight-main.scrollTop-main.clientHeight < 90;
         if (!reply.firstChild) reply.append(document.createTextNode(''));
         reply.firstChild.appendData(choice.delta.content);
@@ -207,7 +211,7 @@ form.onsubmit = async event => {
     if (!confirm('This command sends the query or address to the public web. Continue?')) return;
   } else if ($('ground').checked && !confirm('Allow this question to be sent to Wikipedia?')) return;
   clearSuggestions();
-  const job = active = {stopped:false};
+  const job = active = {stopped:false,started:performance.now()};
   const messages = [...historyRows, {role:'user', content}];
   const question = message('user',content);
   const reply = message('assistant','');
@@ -220,6 +224,12 @@ form.onsubmit = async event => {
     historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit, verification:job.verification, effort:job.effort}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
       job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
+    if (job.first && !job.stopped) {
+      const timing=document.createElement('small');
+      timing.textContent='First text '+((job.first-job.started)/1000).toFixed(2)+' s · Total '+
+        ((performance.now()-job.started)/1000).toFixed(2)+' s · Prompt batch '+model.prefill;
+      reply.parentElement.append(timing);
+    }
     if (job.omitted) $('status').textContent+=' '+job.omitted+' older exchanges left out of the model context.';
     if (job.context?.recalled) $('status').textContent+=' Recalled '+job.context.recalled+' earlier exchanges.';
     if (job.missed) $('status').textContent+=' '+job.missed+' pins did not fit.';
@@ -346,7 +356,9 @@ function showVerification(container,report) {
     'Independent checks · '+report.checked+' checked · '+report.flagged+' flagged' :
     'No supported claims to check independently';
   const note=document.createElement('p');
-  note.textContent='Checks simple equations, weekdays and cited figures. Matching text cannot establish truth.'+
+  note.textContent=({review:'Review conflicting or failed checks.',partial:'Only part of this answer was assessed.',
+    limited:'Only recognized claims were checked.',unassessed:'No eligible claims found.'}[report.uncertainty]||'')+
+    ' Checks arithmetic, weekdays and figures. Matching text cannot establish truth.'+
     (report.truncated?' Partial check.':'')+
     (report.checked>report.findings.length?' Showing 12 results, warnings first.':'');
   panel.append(title,note);
@@ -467,7 +479,9 @@ function returnToChat(dialog, text) {
 }
 fetch('/v1/models').then(r => r.json()).then(({data}) => {
   model = data[0];
-  $('model').textContent = model.id+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
+  $('projectFiles').hidden=!model.exchange;
+  if (model.project) document.title=model.project+' · Vidya';
+  $('model').textContent = (model.project?model.project+' · ':'')+model.id+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
   busy(false);
   chooseMode($('mode').value);
 }).catch(() => $('status').textContent = 'Unable to connect to the local model.');
@@ -495,7 +509,7 @@ function showSources(reply, sources) {
   reply.parentElement.append(detail);
 }
 async function libraryRequest(path, body) {
-  const response = await (body ? post(path, body) : fetch(path));
+  const response = await (body ? post(path, body) : fetch(path, {headers:projectHeaders()}));
   const data = await response.json();
   if (!response.ok) throw Error(data.error.message);
   return data;
@@ -591,7 +605,8 @@ $('persist').onchange = () => {
 
 function storage(mode, operation) {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open('vidya-local', 1);
+    if (!model) return reject(Error('Wait for Vidya to connect.'));
+    const open = indexedDB.open(model.project_key?'vidya-project-'+model.project_key:'vidya-local', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('chats', {keyPath:'id'});
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {

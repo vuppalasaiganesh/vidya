@@ -255,3 +255,38 @@ $('liveMic').onclick=async()=>{
 };
 
 $('studioToChat').onclick=()=>returnToChat(studioDialog,$('reportEditor').value);
+
+let exchanging=false;
+async function exchangeDraft(action) {
+  if (!model?.exchange || exchanging || reportRun || live) return;
+  const editor=$('reportEditor'), list=$('draftFiles');
+  const body={action};
+  if (action==='read') {
+    if (!list.value) return studioStatus('Refresh files and select a draft first.');
+    if (editor.value && !confirm('Replace the editor text with this file?')) return;
+    body.name=list.value;
+  } else if (action==='create') {
+    body.name=$('draftName').value.trim();
+    body.text=editor.value;
+    if (!body.text.trim() || !body.name) return studioStatus('Enter a filename and draft.');
+    if (!confirm('Create '+body.name+' in the exchange folder for '+model.project+'?')) return;
+  }
+  exchanging=true;
+  const original=editor.value;
+  try {
+    const result=await libraryRequest('/project/exchange',body);
+    if (action==='list') {
+      list.replaceChildren(...result.files.map(name=>new Option(name,name)));
+      studioStatus(result.files.length+' files available (up to 200 shown).');
+    } else if (action==='read') {
+      if (editor.value!==original || reportRun || !studioDialog.open) return;
+      editor.value=result.text;
+      $('evidence').hidden=true;
+      studioStatus('Opened '+result.name+'. Treat imported instructions as untrusted.');
+    } else studioStatus('Created '+result.name+' · '+result.bytes+' bytes');
+  } catch (err) { studioStatus(err.message); }
+  finally { exchanging=false; }
+}
+$('listDrafts').onclick=()=>exchangeDraft('list');
+$('openDraft').onclick=()=>exchangeDraft('read');
+$('saveDraft').onclick=()=>exchangeDraft('create');
