@@ -62,3 +62,12 @@ dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 #taskCheckLabel[hidden]{display:none}#taskCheckLabel{margin-bottom:14px}
 #taskStart{background:var(--ink);color:white}#taskStop{color:#962818}
 @media(max-width:450px){header .brand{font-size:19px}header button,#clear{font-size:12px;padding:6px}}
+#studio{width:min(94vw,850px);max-height:92dvh}
+.studioTabs,.studioRow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.studioTabs{margin:12px 0}.studioTabs [aria-pressed=true],#makeDraft,#downloadReport{background:var(--ink);color:white}
+#studio select{padding:10px;background:white;border:1px solid var(--line);border-radius:10px;color:inherit}
+#reportTitle{flex:1;min-width:140px}#studioStatus{color:var(--ink);font-weight:550}
+#liveVideo{width:100%;max-height:32vh;background:#102421;border-radius:12px}
+#evidence{padding:12px 0;overflow-wrap:anywhere}#sourceList a{color:var(--ink)}
+#studio textarea{resize:vertical;line-height:1.5}#studio section[hidden]{display:none}
+@media(max-width:860px){header{flex-wrap:wrap}#model{order:5;width:100%}}

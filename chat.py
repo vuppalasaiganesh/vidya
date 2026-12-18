@@ -139,9 +139,11 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def headers_for(self, code, mime):
+    def headers_for(self, code, mime, attachment=None):
         self.send_response(code)
-        self.send_header("Content-Type", mime+"; charset=utf-8")
+        self.send_header("Content-Type", mime if attachment else mime+"; charset=utf-8")
+        if attachment:
+            self.send_header("Content-Disposition", f'attachment; filename="vidya.{attachment}"')
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
@@ -162,6 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
                   "/chat.js": ("chat.js", "text/javascript"),
                   "/media.js": ("media.js", "text/javascript"),
+                  "/studio.js": ("studio.js", "text/javascript"),
                   "/tasks.js": ("tasks.js", "text/javascript"),
                   "/extras.js": ("extras.js", "text/javascript")}
         if self.path in assets:
@@ -331,6 +334,23 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 return self.error("Expected JSON object.")
+            if self.path == "/studio/run":
+                from reports import serve
+                return serve(self, body)
+            if self.path == "/studio/export":
+                from publish import render, MIME
+                fmt = body.get("format")
+                try:
+                    data = render(fmt, body.get("title"), body.get("text"))
+                except ImportError:
+                    return self.error("Install requirements-documents.txt on the server.", 503)
+                except ValueError as exc:
+                    return self.error(str(exc))
+                except Exception:
+                    return self.error("Rendering failed. Try a shorter draft or Markdown.", 500)
+                self.headers_for(200, MIME[fmt], fmt)
+                self.wfile.write(data)
+                return
             if self.path == "/feedback":
                 if body.get("approved") is not True:
                     return self.error("Review and approve a corrected answer first.")

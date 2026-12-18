@@ -38,7 +38,10 @@ function message(role, text) {
     teach.onclick = () => {
       if (!active && !mediaBusy) correctAnswer(row.previousElementSibling.querySelector('div').textContent,content.textContent);
     };
-    row.append(copy, speak, teach);
+    const draft = document.createElement('button');
+    draft.textContent = 'Make document';
+    draft.onclick = () => openStudio(content.textContent);
+    row.append(copy, speak, teach, draft);
   }
   const remember = document.createElement('button');
   remember.textContent = 'Save note';

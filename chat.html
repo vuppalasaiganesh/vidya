@@ -9,12 +9,14 @@
 <script src="/media.js" defer></script>
 <script src="/extras.js" defer></script>
 <script src="/tasks.js" defer></script>
+<script src="/studio.js" defer></script>
 </head>
 <body>
 <header>
 <div class="brand"><span>✳</span> Vidya</div>
 <div id="model">Connecting…</div>
 <button id="library">Library</button>
+<button id="studioOpen">Studio</button>
 <button id="tasks">Tasks</button>
 <button id="past">History</button>
 <button id="clear">＋ New chat</button>
@@ -80,6 +82,36 @@
 <button id="rejectAction">Deny</button><button id="acceptAction">Approve once</button>
 </section>
 <pre id="taskEvents" tabindex="0" aria-label="Task activity"></pre>
+</dialog>
+<dialog id="studio" aria-labelledby="studioHeading">
+<div class="actions"><h2 id="studioHeading">Vidya Studio</h2><button id="studioClose">Close</button></div>
+<div class="studioTabs">
+<button id="documentsTab" aria-pressed="true">Write</button>
+<button id="researchTab" aria-pressed="false">Deep research</button>
+<button id="liveTab" aria-pressed="false">Live view</button>
+</div>
+<section id="studioWriter">
+<p id="studioHelp"></p>
+<textarea id="brief" aria-label="Brief or search queries" rows="3" maxlength="5000"></textarea>
+<button id="makeDraft">Generate draft</button>
+<button id="cancelDraft" hidden>Stop</button>
+<details id="evidence" hidden><summary>Source excerpts and citation checks</summary><div id="sourceList"></div></details>
+</section>
+<section id="studioLive" hidden>
+<p>Select a camera or screen to describe sampled frames locally. Only share content you want analyzed.</p>
+<div class="studioRow"><button id="camera">Start camera</button><button id="screenShare">Share screen</button><button id="endLive" disabled>Stop capture</button></div>
+<video muted autoplay playsinline id="liveVideo" hidden></video>
+<textarea id="liveQuestion" aria-label="Live question" maxlength="600" rows="2" placeholder="Describe what is happening."></textarea>
+<div class="studioRow"><button id="liveMic" disabled>Ask by voice</button><button id="liveAsk" disabled>Ask now</button>
+<label><input id="continueLive" type="checkbox" checked>Repeat every 5 s after each answer</label></div>
+<p id="liveAnswer" aria-live="polite"></p>
+<button id="keepFrame" disabled>Add observation to draft</button>
+</section>
+<p id="studioStatus" role="status"></p>
+<div class="studioRow"><input id="reportTitle" aria-label="Document title" maxlength="90" value="Vidya report">
+<select id="reportType" aria-label="File format"><option value="docx">Word</option><option value="pdf">PDF</option><option value="pptx">PowerPoint</option><option value="xlsx">Excel</option><option value="md">Markdown</option></select>
+<button id="downloadReport">Download</button></div>
+<textarea id="reportEditor" aria-label="Editable draft" rows="9" maxlength="60000" placeholder="Edit the draft here. Use ## headings, - bullets or a pipe table."></textarea>
 </dialog>
 <main>
 <section id="intro">
