@@ -114,9 +114,13 @@ def build(args, cleanups=None):
     if args.senses:
         from local_media import LocalMedia
         from senses import LocalVideoGen, Senses
+        from artwork import Artist
+        from gpu_backend import select_device
+        art = getattr(args, "art_model", None)
+        artist = Artist(art, select_device("auto")) if art else None
         vgen = LocalVideoGen(args.video_model) if getattr(args, "video_model", None) else None
         tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model),
-                        video_gen=vgen, speech_voice=getattr(args, "voice", None)).tools()
+                        artist=artist, video_gen=vgen, speech_voice=getattr(args, "voice", None)).tools()
     if getattr(args, "math", False):
         from boost import compute_tool
         tools.append(compute_tool())
@@ -163,6 +167,7 @@ def main():
     p.add_argument("--media-folder", action="append")
     p.add_argument("--speech-model")
     p.add_argument("--vision-model")
+    p.add_argument("--art-model", help="Local Stable Diffusion folder")
     p.add_argument("--video-model", help="Local diffusers video model folder")
     p.add_argument("--voice", help="Voice name for TTS output")
     p.add_argument("--github-owner", help="Default GitHub owner/org for --github")

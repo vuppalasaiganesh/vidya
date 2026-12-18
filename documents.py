@@ -326,10 +326,11 @@ def pdf_pages(payload):
     return pages
 
 
-def nearest(db, encoder, query, limit):
+def nearest(db, encoder, query, limit, kind="document"):
     target = encoder.vector(query)
     rows = db.execute("""SELECT v.item AS id, v.part, v.embedding
-                         FROM vectors v WHERE v.model=?""", (encoder.fingerprint,))
+                         FROM vectors v JOIN items i ON i.id=v.item
+                         WHERE v.model=? AND i.kind=?""", (encoder.fingerprint, kind))
     scored = ((float(np.dot(target, np.frombuffer(row["embedding"], dtype="<f4"))),
                row["id"], row["part"]) for row in rows)
     result = []

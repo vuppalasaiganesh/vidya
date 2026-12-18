@@ -44,7 +44,7 @@ class Library:
         with self.connect() as db:
             missing = db.execute("""SELECT p.item,p.part,p.body FROM passages p JOIN items i
                ON i.id=p.item LEFT JOIN vectors v ON v.item=p.item AND v.part=p.part
-               WHERE i.kind='document' AND (v.model IS NULL OR v.model!=?)""",
+               WHERE v.model IS NULL OR v.model!=?""",
                (self.encoder.fingerprint,)).fetchall()
             for row in missing:
                 self.index(db, row["item"], row["part"], row["body"])
@@ -88,8 +88,7 @@ class Library:
                         db.execute("INSERT INTO passages VALUES(?,?,?,?)", (item, part, title, chunk))
                         if number is not None:
                             db.execute("INSERT INTO pages VALUES(?,?,?)", (item, part, number))
-                        if kind == "document":
-                            self.index(db, item, part, chunk)
+                        self.index(db, item, part, chunk)
                     if start+720 >= len(body):
                         break
         return item
@@ -125,8 +124,8 @@ class Library:
                               (terms, kind, limit*2)) if words else []
             lexical = [dict(r) for r in rows]
             vectors = []
-            if kind == "document" and self.encoder is not None:
-                vectors = nearest(db, self.encoder, query, limit*2)
+            if self.encoder is not None:
+                vectors = nearest(db, self.encoder, query, limit*2, kind)
             results = combine(lexical, vectors, limit)
             for row in results:
                 page = db.execute("SELECT page FROM pages WHERE item=? AND part=?",

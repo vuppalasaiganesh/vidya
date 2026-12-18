@@ -194,11 +194,13 @@ class Vidya(nn.Module):
     def reset_rope(self):
         self.cos, self.sin = rope_tables(self.c, self.tokens.weight.device)
 
-    def forward(self, ids, return_aux=False, last_only=False):
-        t = ids.shape[1]
+    def forward(self, ids, return_aux=False, last_only=False, prefix=None):
+        t = ids.shape[1] + (prefix.shape[1] if prefix is not None else 0)
         if t > self.c.context:
             raise ValueError("Input exceeds context")
         x = self.tokens(ids)
+        if prefix is not None:
+            x = torch.cat((prefix.to(x), x), dim=1)
         penalties = []
         for block in self.blocks:
             args = (x, self.cos[:t], self.sin[:t])

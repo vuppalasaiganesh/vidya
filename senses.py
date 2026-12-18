@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import uuid
 
 import numpy as np
 
@@ -88,16 +89,17 @@ class Senses:
         shots = []
         if mode == "scene":
             out_pat = str(tmp / "scene_%03d.jpg")
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-ss", f"{lo:.2f}", "-t", f"{span:.2f}", "-i", str(video),
-                 "-vf", f"select='gt(scene,0.3)',scale=768:-2", "-vsync", "vfr",
+            decoded = subprocess.run(
+                ["ffmpeg", "-v", "info", "-ss", f"{lo:.2f}", "-t", f"{span:.2f}", "-i", str(video),
+                 "-vf", f"select='gt(scene,0.3)',showinfo,scale=768:-2", "-vsync", "vfr",
                  "-frames:v", str(count), out_pat],
-                timeout=90, check=True,
+                timeout=90, check=True, stderr=subprocess.PIPE, text=True,
             )
+            times = re.findall(r"pts_time:\s*([-+0-9.eE]+)", decoded.stderr)
             found = sorted(tmp.glob("scene_*.jpg"))
-            if found:
+            if found and len(times) >= len(found):
                 for i, file in enumerate(found):
-                    at = lo + span * (i + 0.5) / len(found)
+                    at = lo + float(times[i])
                     shots.append((at, file))
                 return duration, shots, tmp
         for i in range(count):
@@ -111,9 +113,9 @@ class Senses:
             shots.append((at, file))
         return duration, shots, tmp
 
-    def audio_samples(self, file, seconds=60):
+    def audio_samples(self, file, seconds=60, start=0):
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(file), "-t", str(seconds), "-ac", "1", "-ar", "16000",
+            ["ffmpeg", "-v", "error", "-ss", str(start), "-i", str(file), "-t", str(seconds), "-ac", "1", "-ar", "16000",
              "-f", "f32le", "-"],
             capture_output=True, timeout=120, check=True,
         ).stdout
@@ -136,7 +138,11 @@ class Senses:
         speech = ""
         if getattr(self.media, "speech", None):
             try:
-                speech = "\nSpeech transcript: " + self.media.transcribe(self.audio_samples(video))["text"]
+                start = max(0., float(start_sec or 0))
+                end = min(duration, float(end_sec) if end_sec is not None else duration, start+60)
+                if end > start:
+                    raw = self.audio_samples(video, end-start, start)
+                    speech = f"\nSpeech [{_fmt_ts(start)}–{_fmt_ts(end)}]: " + self.media.transcribe(raw)["text"]
             except Exception as exc:
                 speech = f"\n(No speech transcribed: {exc})"
         return f"Video ({duration:.1f}s, {len(notes)} frames, mode={mode}):\n" + "\n".join(notes) + speech
@@ -166,26 +172,30 @@ class Senses:
             return "No speech model configured (start with --speech-model)."
         return self.media.transcribe(self.audio_samples(self.path(path)))["text"]
 
-    def speak(self, text, voice=None, play=False):
+    def speak(self, text, voice=None, play=False, speed=1.0):
+        if type(speed) not in (int, float) or not .5 <= speed <= 2:
+            raise ValueError("Choose a speech speed between 0.5 and 2.")
         if not 0 < len(text) <= 4000:
             raise ValueError("Speak between 1 and 4,000 characters.")
         chosen = voice or self.voice
-        file = self.out / time.strftime("speech-%Y%m%d-%H%M%S.wav")
+        file = self.out / f"speech-{uuid.uuid4().hex}.wav"
         try:
             from kokoro import KPipeline
             import soundfile
-            audio = np.concatenate([a for _, _, a in KPipeline(lang_code="a")(text, voice=chosen)])
-            soundfile.write(file, audio, 24000)
+            audio = np.concatenate([a for _, _, a in KPipeline(lang_code="a")(text, voice=chosen, speed=speed)])
+            peak = np.max(np.abs(audio))
+            if not np.isfinite(peak) or peak == 0:
+                raise ValueError("Speech generator returned unusable audio")
+            soundfile.write(file, audio * min(2., .95/peak), 24000)
         except ImportError:
             if shutil.which("say"):
                 file = file.with_suffix(".aiff")
-                cmd = ["say", "-o", str(file)]
+                cmd = ["say", "-o", str(file), "-r", str(round(175*speed))]
                 if chosen and chosen != "af_heart":
                     cmd += ["-v", chosen]
-                cmd.append(text)
-                subprocess.run(cmd, check=True, timeout=120)
+                subprocess.run(cmd, input=text, text=True, check=True, timeout=120)
             elif shutil.which("espeak-ng"):
-                subprocess.run(["espeak-ng", "-w", str(file), text], check=True, timeout=120)
+                subprocess.run(["espeak-ng", "-s", str(round(175*speed)), "-w", str(file), "--stdin"], input=text, text=True, check=True, timeout=120)
             else:
                 raise RuntimeError("Install kokoro (pip install kokoro soundfile) for speech output.")
         if play:
@@ -205,7 +215,7 @@ class Senses:
         from PIL import Image, PngImagePlugin
         info = PngImagePlugin.PngInfo()
         info.add_text("Description", "AI-generated by Vidya: " + prompt[:300])
-        file = self.out / time.strftime("image-%Y%m%d-%H%M%S.png")
+        file = self.out / f"image-{uuid.uuid4().hex}.png"
         Image.open(BytesIO(png)).save(file, pnginfo=info)
         return f"Saved image to {file}"
 
@@ -235,15 +245,29 @@ class Senses:
     def generate_video(self, prompt, seconds=4, fps=16, image_path=None, narration=None, width=768, height=512):
         if BLOCKED_IMAGE.search(prompt):
             return "Refused: that video request is not allowed."
+        if type(fps) is not int or not 1 <= fps <= 60:
+            raise ValueError("Use 1–60 frames per second")
+        if any(type(n) is not int or n % 8 or not 128 <= n <= 1920 for n in (width, height)):
+            raise ValueError("Use dimensions divisible by eight from 128 to 1920")
         secs = max(1, min(int(seconds), 30))
-        out_file = self.out / time.strftime("video-%Y%m%d-%H%M%S.mp4")
+        out_file = self.out / f"video-{uuid.uuid4().hex}.mp4"
 
         # 1. Native local video diffusion backend (Wan / CogVideoX / LTX-Video / SVD)
         if self.video_gen is not None:
             ref_bytes = self.path(image_path).read_bytes() if image_path else None
             mp4_bytes = self.video_gen.render(prompt, seconds=secs, fps=fps, image=ref_bytes,
                                               width=width, height=height)
-            out_file.write_bytes(mp4_bytes)
+            if narration:
+                spoken = self.speak(narration).removeprefix("Saved speech to ")
+                with tempfile.TemporaryDirectory() as tmp:
+                    silent = Path(tmp) / "silent.mp4"
+                    silent.write_bytes(mp4_bytes)
+                    subprocess.run(["ffmpeg", "-v", "error", "-i", str(silent), "-i", spoken,
+                                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                                    "-c:a", "aac", "-af", "apad", "-shortest", str(out_file)],
+                                   check=True, timeout=180)
+            else:
+                out_file.write_bytes(mp4_bytes)
             return f"Saved generated video to {out_file}"
 
         # 2. Storyboard / Ken Burns composer using image_path or image generator + ffmpeg (+ optional narration)
@@ -265,15 +289,15 @@ class Senses:
             if spoken.startswith("Saved speech to "):
                 audio_file = Path(spoken.removeprefix("Saved speech to ").strip())
 
-        total_frames = max(24, secs * 24)
+        total_frames = secs * fps
         vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-              f"zoompan=z='min(zoom+0.0015,1.18)':d={total_frames}:s={width}x{height}:fps=24")
+              f"zoompan=z='min(zoom+0.0015,1.18)':d={total_frames}:s={width}x{height}:fps={fps}")
         cmd = ["ffmpeg", "-v", "error", "-y", "-loop", "1", "-i", str(src_img)]
         if audio_file:
             cmd += ["-i", str(audio_file)]
         cmd += ["-vf", vf, "-t", str(secs), "-c:v", "libx264", "-pix_fmt", "yuv420p"]
         if audio_file:
-            cmd += ["-c:a", "aac", "-shortest"]
+            cmd += ["-c:a", "aac", "-af", "apad", "-shortest"]
         cmd.append(str(out_file))
         subprocess.run(cmd, check=True, timeout=180)
         return f"Saved generated video to {out_file}"
@@ -299,12 +323,12 @@ class Senses:
                  schema(["path"], path=("string", "Audio or video file")), self.transcribe, "read", untrusted=True),
             Tool("speak", "Turn text into a spoken audio file (and optionally play it aloud).",
                  schema(["text"], text=("string", "Text to speak"), voice=("string", "Voice name"),
-                        play=("boolean", "Play audio immediately")),
+                        speed=("number", "Speech rate multiplier 0.5 to 2"), play=("boolean", "Play audio immediately")),
                  self.speak, "write"),
             Tool("draw", "Generate an image from a text description.",
                  schema(["prompt"], prompt=("string", "Image description"),
                         width=("integer", "Width px"), height=("integer", "Height px"),
-                        seed=("integer", "Optional random seed")),
+                        negative_prompt=("string", "Features to avoid"), seed=("integer", "Optional random seed")),
                  self.draw, "write"),
             Tool("edit_image", "Edit an existing image (resize, rotate, grayscale, autocontrast, flip_horizontal).",
                  schema(["path", "operation"], path=("string", "Image path"),
@@ -314,7 +338,7 @@ class Senses:
                  self.edit_image, "write"),
             Tool("generate_video", "Generate an MP4 video from a prompt, keyframe image, and optional voice narration.",
                  schema(["prompt"], prompt=("string", "Video description"),
-                        seconds=("integer", "Duration in seconds (1-30)"),
+                        seconds=("integer", "Duration in seconds (1-30)"), fps=("integer", "Frames per second"),
                         image_path=("string", "Optional starting keyframe image"),
                         narration=("string", "Optional spoken voiceover script")),
                  self.generate_video, "write"),
@@ -382,19 +406,25 @@ class LocalVideoGen:
         from diffusers import DiffusionPipeline
         from diffusers.utils import export_to_video
         if self.pipe is None:
-            self.pipe = DiffusionPipeline.from_pretrained(
-                str(self.folder), local_files_only=True, torch_dtype=torch.bfloat16)
-            if hasattr(self.pipe, "enable_model_cpu_offload"):
-                self.pipe.enable_model_cpu_offload()
+            from gpu_backend import select_device
+            device = select_device(self.device)
+            dtype = torch.float32 if device.type == "cpu" else torch.float16
+            if device.type == "cuda" and torch.cuda.is_bf16_supported():
+                dtype = torch.bfloat16
+            pipe = DiffusionPipeline.from_pretrained(
+                str(self.folder), local_files_only=True, torch_dtype=dtype, use_safetensors=True)
+            if device.type == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe.to(device)
+            self.pipe = pipe
         num_frames = max(16, int(seconds) * int(fps))
         kwargs = dict(prompt=prompt, num_frames=num_frames, width=int(width), height=int(height))
         if image is not None:
             from PIL import Image
             kwargs["image"] = Image.open(BytesIO(image)).convert("RGB")
         frames = self.pipe(**kwargs).frames[0]
-        tmp = Path(tempfile.mktemp(suffix=".mp4"))
-        try:
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder) / "clip.mp4"
             export_to_video(frames, str(tmp), fps=int(fps))
             return tmp.read_bytes()
-        finally:
-            tmp.unlink(missing_ok=True)

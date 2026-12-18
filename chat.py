@@ -370,7 +370,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.server.lock.acquire(blocking=False):
                     return self.error("Wait for the current operation.", 429)
                 try:
-                    png = self.server.artist.render(body.get("prompt"))
+                    png = self.server.artist.render(body.get("prompt"), **{
+                        key: body[key] for key in ("width", "height", "seed", "negative_prompt") if key in body})
                 except ImportError:
                     return self.error("Install requirements-extras.txt.", 503)
                 except ValueError as exc:
@@ -400,7 +401,13 @@ class Handler(BaseHTTPRequestHandler):
                         or kind not in ("memory", "document") or type(count) is not int
                         or not 1 <= count <= 8):
                     return self.error("Send query (1-256 chars), kind memory|document and limit 1-8.")
-                return self.reply({"results": self.server.library.search(query, kind, count)})
+                if not self.server.lock.acquire(blocking=False):
+                    return self.error("Wait for the current operation.", 429)
+                try:
+                    matches = self.server.library.search(query, kind, count)
+                finally:
+                    self.server.lock.release()
+                return self.reply({"results": matches})
             if self.path == "/v1/embeddings":
                 return self.embeddings(body)
             if self.path == "/library/delete":
@@ -559,7 +566,7 @@ if __name__ == "__main__":
                    help="Private library directory outside the checkout")
     p.add_argument("--device", choices=["auto","cpu","mps","cuda"], default="auto")
     p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
-    p.add_argument("--semantic", action="store_true", help="Index documents with local Vidya vectors")
+    p.add_argument("--semantic", action="store_true", help="Index documents and saved memories with local Vidya vectors")
     p.add_argument("--speech-model", type=Path, help="Local faster-whisper model folder")
     p.add_argument("--vision-model", type=Path, help="Local SmolVLM instruction model folder")
     p.add_argument("--art-model", type=Path, help="Local Stable Diffusion 1.x folder")

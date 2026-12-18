@@ -10,7 +10,13 @@ class Artist:
         self.device = device
         self.pipeline = None
 
-    def render(self, prompt):
+    def render(self, prompt, width=512, height=512, seed=None, negative_prompt=None):
+        if any(type(n) is not int or n % 8 or not 256 <= n <= 1024 for n in (width, height)):
+            raise ValueError("Use dimensions divisible by eight from 256 to 1024.")
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+            raise ValueError("Choose an unsigned 32-bit seed.")
+        if negative_prompt is not None and (not isinstance(negative_prompt, str) or len(negative_prompt) > 600):
+            raise ValueError("Use a negative prompt of at most 600 characters.")
         if not self.folder or not (self.folder/"model_index.json").is_file():
             raise ValueError("Configure --art-model with a local Stable Diffusion pipeline.")
         if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 600:
@@ -26,8 +32,9 @@ class Artist:
             pipe.enable_attention_slicing()
             self.pipeline = pipe.to(self.device)
         with torch.inference_mode():
-            result = self.pipeline(prompt.strip(), height=512, width=512, num_inference_steps=25,
-                generator=torch.Generator(device="cpu").manual_seed(secrets.randbits(32)))
+            result = self.pipeline(prompt.strip(), height=height, width=width, num_inference_steps=25,
+                negative_prompt=negative_prompt,
+                generator=torch.Generator(device="cpu").manual_seed(secrets.randbits(32) if seed is None else seed))
         if result.nsfw_content_detected is None or result.nsfw_content_detected[0]:
             raise ValueError("Image withheld by the local safety check.")
         buffer = BytesIO()

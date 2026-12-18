@@ -4,6 +4,8 @@ The [TinyStories pilot](recipes/README.md) has a recorded training run. The new 
 The previous Ollama integration remains in Git history only. This branch contains
 no pretrained weights, downloaded tokenizer, teacher model or hosted inference API.
 
+[Try the pilot in your browser](FOUNDATIONS.md#weekend-chat) or explore [data preparation, reasoning and native media training](FOUNDATIONS.md).
+
 See [Local operations](OPERATIONS.md) for scheduled tasks, scoped API keys and model comparisons.
 
 Open **Studio** for [sampled live vision, deep research and document exports](STUDIO.md).

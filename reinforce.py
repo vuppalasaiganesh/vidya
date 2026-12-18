@@ -22,6 +22,23 @@ def normalize(text):
 
 def reward(text, answers, metric):
     text = normalize(text)
+    if metric == "steps":
+        # A lucky final guess earns nothing if the first intermediate result is wrong.
+        if not re.fullmatch(r"-?[0-9]+(?:, *-?[0-9]+)*", text):
+            return 0.0
+        actual = text.replace(" ", "").split(",")
+        best = 0.
+        for answer in answers:
+            target = answer.replace(" ", "").split(",")
+            if len(actual) > len(target):
+                continue
+            correct = 0
+            for predicted, expected in zip(actual, target):
+                if predicted != expected:
+                    break
+                correct += 1
+            best = max(best, (correct / len(target))**2)
+        return best
     if metric == "words":
         words = re.findall(r"[^\W_]+", text)
         hits = len(set(words) & answers) / len(answers)
@@ -157,7 +174,6 @@ def train(args, rt, data):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     common(p)
-    p.add_argument("--no-recompute", action="store_true")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--base", type=Path)
     src.add_argument("--resume", type=Path)
@@ -170,7 +186,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--temperature", type=float, default=1.)
-    p.add_argument("--metric", choices=["exact", "f1", "words"], default="exact")
+    p.add_argument("--metric", choices=["exact", "f1", "words", "steps"], default="exact")
     args = p.parse_args()
     if (args.group < 2 or min(args.steps, args.length, args.interval) < 1 or
             not 0 < args.lr < 1 or not 0.01 <= args.temperature <= 2):
