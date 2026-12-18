@@ -58,9 +58,20 @@ def main():
     p.add_argument("--lengths", default="1000,4000,8000")
     p.add_argument("--depths", default="0,0.25,0.5,0.75,1")
     p.add_argument("--repeats", type=int, default=2)
+    p.add_argument("--million", action="store_true", help="Use packed local sparse inference")
+    p.add_argument("--device", choices=["auto","cpu","cuda","mps"], default="auto")
     args = p.parse_args()
     from research import brain_for
-    result = evaluate(brain_for(args.bundle), [int(x) for x in args.lengths.split(",")],
+    if args.million:
+        from inference import Engine
+        from agents import LocalBrain
+        from sparse_context import extend
+        engine = Engine(args.bundle, device=args.device)
+        extend(engine)
+        brain = LocalBrain(engine, temperature=0, maximum=24)
+    else:
+        brain = brain_for(args.bundle)
+    result = evaluate(brain, [int(x) for x in args.lengths.split(",")],
                       [float(x) for x in args.depths.split(",")], args.repeats)
     for row in result["grid"]:
         print(f"{row['tokens']:>6} tokens, depth {row['depth']:.2f}: {row['accuracy']:.0%}")

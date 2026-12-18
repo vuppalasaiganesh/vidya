@@ -108,9 +108,9 @@ struggled with topic constraints. There is no comparable 8B score here.
 | Reference | Vidya implementation | Main unresolved gap |
 | --- | --- | --- |
 | [Claude Opus 5.5](https://www.anthropic.com/claude/opus) coding and agents | Local workspace tools, review, permission checks and recoverable workflows | Reliable completion of long, unfamiliar coding tasks remains unmeasured |
-| Opus 5.5 context | Up to 16,384 tokens in the long 8B profile, with selective recall | Opus advertises a 1M context window. Retrieval can omit relevant details |
+| Opus 5.5 context | 16,384 native positions in the long 8B profile and an [experimental sparse extension](EXTENSIONS.md) | Opus advertises a 1M context window. Retrieval can omit relevant details |
 | [Project Astra](https://deepmind.google/models/project-astra/) live perception | Sampled browser vision, voice interruption and an experimental timed clip adapter | Native continuous interaction, object continuity and interruption latency remain unproven |
-| Astra memory and apps | Local project history, shared files and optional desktop control | No equivalent cross-device memory or demonstrated broad app integration |
+| Astra memory and apps | Local project history, shared files and optional desktop control | Encrypted note sync only. Cross-device conversation continuity and broad app integration remain open |
 
 For a future comparison, use the same held-out coding tasks, questions,
 videos and interruption scripts on each available system. Report successful

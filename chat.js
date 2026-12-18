@@ -112,7 +112,7 @@ async function cancel(job) {
 async function stream(job, messages, reply) {
   const smart=$('trim').checked && $('smart').checked;
   const pins=[];
-  const turns=messages.map(({role,content})=>({role,content}));
+  let turns=messages.map(({role,content})=>({role,content}));
   job.omitted=job.missed=0;
   if ($('trim').checked) {
     // Reserve request bytes for pins first, then reconstruct chronological indices.
@@ -123,7 +123,7 @@ async function stream(job, messages, reply) {
       for (let i=turns.length-3;i>=0;i-=2) {
         if (smart && !!messages[i].pinned!==priority) continue;
         const size=new Blob([JSON.stringify(turns.slice(i,i+2))]).size;
-        if (bytes+size>235000 || (priority && pinned>=32)) {
+        if (bytes+size>(model.sparse?15000000:235000) || (priority && pinned>=32)) {
           if (!smart) break;
           if (priority) job.missed++;
           continue;
@@ -139,7 +139,8 @@ async function stream(job, messages, reply) {
       if (smart && messages[i].pinned) pins.push(packed.length/2);
       packed.push(turns[i],turns[i+1]);
     }
-    turns.splice(0,turns.length-1,...packed);
+    packed.push(turns.at(-1));
+    turns=packed;
   }
   const style=$('styleChoice').value;
   if (style) turns.unshift({role:'system',content:'Preferred reply style is '+style+'. Follow the requested format.'});
@@ -481,7 +482,7 @@ fetch('/v1/models').then(r => r.json()).then(({data}) => {
   model = data[0];
   $('projectFiles').hidden=!model.exchange;
   if (model.project) document.title=model.project+' · Vidya';
-  $('model').textContent = (model.project?model.project+' · ':'')+model.id+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
+  $('model').textContent = (model.project?model.project+' · ':'')+model.id+(model.sparse?' · Sparse 1M':'')+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
   busy(false);
   chooseMode($('mode').value);
 }).catch(() => $('status').textContent = 'Unable to connect to the local model.');

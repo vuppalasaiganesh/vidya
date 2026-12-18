@@ -164,6 +164,36 @@ class MacBackend:
         subprocess.run(["open", "-a", name], check=True, timeout=20, capture_output=True)
 
 
+    def window_titles(self):
+        return json.loads(osascript("""
+const p = Application("System Events").processes.whose({frontmost:true})[0];
+JSON.stringify({app:p.name(), windows:p.windows.name().slice(0,20)});
+""", "JavaScript"))
+
+    def raise_window(self, app, title):
+        # Compare the app and exact title again in the same accessibility request.
+        script = """
+const target = %s;
+const p = Application("System Events").processes.whose({frontmost:true})[0];
+if (p.name() !== target.app) throw Error("Application changed");
+const matches = p.windows.whose({name:target.title})();
+if (matches.length !== 1) throw Error("Window changed or ambiguous");
+matches[0].actions.byName("AXRaise").perform();
+""" % json.dumps(dict(app=app, title=title))
+        osascript(script, "JavaScript")
+
+    def menu(self, app, window, category, item):
+        script = """
+const t = %s;
+const p = Application("System Events").processes.whose({frontmost:true})[0];
+if (p.name() !== t.app || p.windows[0].name() !== t.window) throw Error("Target changed");
+const cmd = p.menuBars[0].menuBarItems.byName(t.category).menus[0].menuItems.byName(t.item);
+if (!cmd.enabled()) throw Error("Menu item disabled");
+cmd.click();
+""" % json.dumps(dict(app=app, window=window, category=category, item=item))
+        osascript(script, "JavaScript")
+
+
 class PyAutoGUIBackend:
     name = "pyautogui"
 
@@ -260,6 +290,11 @@ def backend(dry=False):
         return PyAutoGUIBackend()
     except ImportError as exc:
         raise RuntimeError("Install pyautogui for computer control on this system.") from exc
+
+
+MENUS = {"zoom_in": ("View", "Zoom In"), "zoom_out": ("View", "Zoom Out"),
+         "actual_size": ("View", "Actual Size"), "select_all": ("Edit", "Select All"),
+         "next_tab": ("Window", "Show Next Tab"), "previous_tab": ("Window", "Show Previous Tab")}
 
 
 class Controls:
@@ -402,12 +437,56 @@ class Controls:
         time.sleep(max(0.0, min(float(seconds), 10.0)))
         return "Waited."
 
-    def tools(self):
+    def windows(self):
+        state = self.confirm_target()
+        result = self.device.window_titles()
+        if result["app"] != state["app"] or self.device.front_app() != state["app"]:
+            raise PermissionError("Application changed")
+        from safety import redact
+        return redact(json.dumps(result, ensure_ascii=False))[:2000]
+
+    def activate_window(self, title):
+        state = self.confirm_target()
+        if not title.strip() or len(title) > 200:
+            raise ValueError("Choose one exact visible window title")
+        self.guard()
+        self.device.raise_window(state["app"], title)
+        self.observed, self.last = None, []
+        self.settle()
+        after = self.snapshot()
+        if after["app"] != state["app"] or after.get("window") != title:
+            raise PermissionError("Could not confirm foreground window. Observe again.")
+        return "Foreground window confirmed. Observe before another action."
+
+    def invoke_menu(self, command):
+        state = self.confirm_target()
+        if command not in MENUS:
+            raise ValueError("Unsupported menu action")
+        self.guard()
+        self.device.menu(state["app"], state["window"], *MENUS[command])
+        self.observed, self.last = None, []
+        self.settle()
+        return "Requested menu command. Observe to check its effect."
+
+    def native_tools(self):
+        if not self.apps or not hasattr(self.device, "window_titles"):
+            return []
         return [
+            Tool("app_windows", "List the observed macOS application's window titles.",
+                 schema(), self.windows, untrusted=True),
+            Tool("activate_window", "Raise an exact named window of the observed app.",
+                 schema(["title"], title=("string", "Exact window title")), self.activate_window, "control"),
+            Tool("app_menu", "Choose a supported native menu item in the observed app.",
+                 schema(["command"], command=("string", "Menu action", dict(enum=list(MENUS)))),
+                 self.invoke_menu, "control"),
+        ]
+
+    def tools(self):
+        return self.native_tools() + [
             Tool("observe", "Describe the screen: front app, window and numbered on-screen controls with positions.",
-                 schema(), self.observe),
+                 schema(), self.observe, untrusted=True),
             Tool("look", "Ask the vision model a question about the current screenshot.",
-                 schema(["question"], question=("string", "What to find or read on screen")), self.look),
+                 schema(["question"], question=("string", "What to find or read on screen")), self.look, untrusted=True),
             Tool("click", "Click an element number from observe, or x/y screen coordinates.",
                  schema(element=("integer", "Element number from observe"), x=("integer", "Screen x"),
                         y=("integer", "Screen y"), button=("string", "left or right", dict(enum=["left", "right"])),
@@ -423,7 +502,7 @@ class Controls:
                  schema(["name"], name=("string", "Application name")), self.open_app, "control"),
             Tool("wait_for_control", "Wait for an exact visible label and return a fresh observation.",
                  schema(["label"], label=("string", "Expected label"),
-                        seconds=("number", "Wait limit, up to 10 seconds")), self.wait_for_control),
+                        seconds=("number", "Wait limit, up to 10 seconds")), self.wait_for_control, untrusted=True),
             Tool("wait", "Wait up to 10 seconds for something to load.",
                  schema(seconds=("number", "Seconds")), self.wait),
         ]

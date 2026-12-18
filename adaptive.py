@@ -34,7 +34,7 @@ def followup(tok, candidate, instruction):
 
 def request_cache(engine, ids, question, evidence, mode, limit):
     from inference import Engine, PromptCache
-    if (isinstance(engine, Engine) and len(ids) >= 128 and depth(question, mode, len(evidence))
+    if (isinstance(engine, Engine) and not getattr(engine, "sparse", False) and len(ids) >= 128 and depth(question, mode, len(evidence))
             and engine.cfg.context-len(ids)-limit >= 96):
         return PromptCache(engine, ids, max(limit, 192)+480)
     return None
@@ -42,6 +42,9 @@ def request_cache(engine, ids, question, evidence, mode, limit):
 
 def refine(engine, ids, question, evidence, mode, event, limit, notify=lambda stage: None, prompt_cache=None):
     """Preserve room for the requested final answer. Never export intermediate text."""
+    if mode == "auto" and getattr(engine, "sparse", False) and len(ids) > 16384:
+        return ids, dict(mode=mode, planned=0, passes=0, extra_tokens=0, applied=False,
+                         fallback="long sparse prompt")
     requested = depth(question, mode, len(evidence))
     info = dict(mode=mode, planned=requested, passes=0, extra_tokens=0, applied=False)
     if not requested:

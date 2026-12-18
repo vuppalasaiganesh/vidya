@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
 
+from sparse_context import angles, Layout
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
 from dialogue import encode_turns, turns
@@ -174,10 +175,16 @@ class Engine:
             raise ValueError("Invalid cache position")
         h = c.width//c.heads
         x = w["tokens.weight"].embed(torch.tensor(ids, dtype=torch.long, device=self.cos.device))
-        cos, sin = self.cos[start:end].to(x.dtype), self.sin[start:end].to(x.dtype)
+        cos, sin = angles(self, start, end, x.dtype)
+        sparse = getattr(self, "sparse", False)
+        layout = Layout(start, end, capacity, x.device) if sparse else None
+        if sparse and start != cache.get("position", 0):
+            raise ValueError("Sparse decoding requires sequential positions")
+        if sparse:
+            cache["position"] = end
         # Every layer attends to the same positions. A single token sees the entire prefix.
-        mask = None
-        if len(ids) > 1 and start:
+        mask = layout.mask if sparse else None
+        if not sparse and len(ids) > 1 and start:
             positions = torch.arange(end, device=x.device)
             mask = positions[None, :] <= positions[start:, None]
 
@@ -194,15 +201,19 @@ class Engine:
             if i not in cache:
                 if start:
                     raise ValueError("Missing attention prefix")
-                cache[i] = x.new_empty((2, c.kv_heads, capacity, h))
-            elif cache[i].size(2) < end:
-                raise ValueError("Attention cache capacity exceeded")
-            keys, values = cache[i].unbind(0)
-            keys[:, start:end] = rotate(k, cos, sin)
-            values[:, start:end] = v
+                cache[i] = x.new_empty((2, c.kv_heads, layout.size if sparse else capacity, h))
+            if sparse:
+                keys, values = layout.write(cache[i], rotate(k, cos, sin), v)
+            else:
+                if cache[i].size(2) < end:
+                    raise ValueError("Attention cache capacity exceeded")
+                keys, values = cache[i].unbind(0)
+                keys[:, start:end] = rotate(k, cos, sin)
+                values[:, start:end] = v
+                keys, values = keys[:, :end], values[:, :end]
             attn = F.scaled_dot_product_attention(
-                rotate(q, cos, sin), keys[:, :end], values[:, :end],
-                attn_mask=mask, is_causal=(start == 0 and len(ids) > 1), enable_gqa=True)
+                rotate(q, cos, sin), keys, values,
+                attn_mask=mask, is_causal=(not sparse and start == 0 and len(ids) > 1), enable_gqa=True)
             x = x + w[p+"out.weight"](attn.transpose(0, 1).reshape(len(ids), c.width))
             y = norm(x, p+"norm2.weight")
             def project(prefix, inputs):
@@ -258,6 +269,8 @@ class Engine:
         # The final sampled token is never fed back to the model.
         capacity = len(ids) + maximum - 1
         cache, offset, output, emitted = {}, 0, [], ""
+        if getattr(self, "sparse", False):
+            prompt_cache = None
         if prompt_cache is not None:
             cache, offset, capacity = prompt_cache.begin(self, ids, capacity)
         generator = None if seed is None else torch.Generator().manual_seed(seed)

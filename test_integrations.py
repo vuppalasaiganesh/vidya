@@ -205,6 +205,16 @@ class ServerChecks(unittest.TestCase):
                 self.post(path, self.chat(vidya=invalid))
             self.assertEqual(error.exception.code, 400)
 
+    def test_exact_answers_skip_generation(self):
+        body = self.chat(vidya={"effort":"auto"})
+        body["messages"][0]["content"] = "/solve 2*x=5"
+        response = self.post("/v1/chat/completions", body)
+        self.assertIn("5/2", response["choices"][0]["message"]["content"])
+        body["messages"][0]["content"] = "/prove a | b |- a"
+        raw = self.post("/v1/chat/completions", dict(body, stream=True), raw=True)
+        self.assertIn("Counterexample", raw)
+        self.assertFalse(self.engine.seen)
+
     def test_project_binding(self):
         from projects import Project
         project = self.server.project = Project("demo", self.server.library.path.parent)

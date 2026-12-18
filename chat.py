@@ -250,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
                 owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context,
                 project=project.name if project else None, project_key=project.key if project else "",
                 exchange=bool(project and project.exchange), prefill=getattr(engine, "prefill", 32),
+                sparse=getattr(engine, "sparse", False), native_context=getattr(engine, "native_context", engine.cfg.context),
                 expanded_bytes=getattr(engine, "expanded_bytes", 0),
                 device=engine.device.type, semantic=self.server.library.encoder is not None)]))
         else:
@@ -429,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             cap = {"/project/exchange": 750_000, "/library/save": 6_100_000, "/v1/embeddings": 1_100_000}.get(self.path, 262144)
+            if self.path == "/v1/chat/completions" and getattr(self.server.engine, "sparse", False):
+                cap = 16_000_000
             if not 0 < length <= cap:
                 return self.error(f"Request must be 1–{cap} bytes.", 413)
             body = json.loads(self.rfile.read(length))
@@ -585,7 +588,9 @@ class Handler(BaseHTTPRequestHandler):
             prompt_fixes = None
             if polish and isinstance(body.get("messages"), list) and body["messages"]:
                 last_msg = body["messages"][-1]
-                if isinstance(last_msg, dict) and last_msg.get("role") == "user" and isinstance(last_msg.get("content"), str):
+                if (isinstance(last_msg, dict) and last_msg.get("role") == "user"
+                        and isinstance(last_msg.get("content"), str)
+                        and not last_msg["content"].lstrip().startswith(("/solve ", "/prove "))):
                     import director
                     fix_info = director.analyze_prompt(last_msg["content"])
                     if fix_info["changed"]:
@@ -625,8 +630,18 @@ class Handler(BaseHTTPRequestHandler):
                     meta["vidya_prompt_fixes"] = prompt_fixes
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
-            explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
-            if not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")):
+            explicit = question.partition(" ")[0] in ("/solve", "/prove", "/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
+            direct = None
+            if not scoped and question.partition(" ")[0] in ("/solve", "/prove"):
+                from deductions import solve, prove
+                if extra["specs"] or extra["prefill"] or extra["stops"]:
+                    raise ValueError("Use plain chat without custom stops for symbolic commands")
+                action, _, expr = question.partition(" ")
+                direct = solve(expr) if action == "/solve" else prove(expr)
+                direct_count = len(self.server.engine.tok.encode(direct).ids)
+                if direct_count > limit:
+                    raise ValueError("Increase the answer budget for the complete proof result")
+            elif not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")):
                 ids, evidence = enrich(self.server.engine, self.server.library,
                                        body["messages"], local, event, self.server.online, base_ids=ids,
                                        allow_compute=getattr(self.server, "compute", False),
@@ -672,14 +687,17 @@ class Handler(BaseHTTPRequestHandler):
             gen_kw = dict(repetition_penalty=extra["repetition_penalty"]) if extra["repetition_penalty"] != 1.0 else {}
             if prompt_cache is not None:
                 gen_kw["prompt_cache"] = prompt_cache
-            for count, (piece, done) in enumerate(self.server.engine.generate(
+            output = [(direct, "stop")] if direct is not None else self.server.engine.generate(
                     ids + extra["prefill_ids"], limit, temp, event,
-                    extra["top_p"], extra["seed"], **gen_kw), 1):
+                    extra["top_p"], extra["seed"], **gen_kw)
+            for count, (piece, done) in enumerate(output, 1):
                 out = hold.feed(piece)
                 emit_piece(out)
                 if hold.stopped:
                     break
                 finish = done or finish
+            if direct is not None:
+                count = direct_count
             tail = hold.flush()
             emit_piece(tail)
             if stream:
@@ -770,6 +788,7 @@ if __name__ == "__main__":
     p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
     p.add_argument("--project", help="Named local project with separate memory, history and logs")
     p.add_argument("--exchange", type=Path, help="Existing dedicated folder for explicit Studio file handoffs")
+    p.add_argument("--million", action="store_true", help="Experimental sparse inference up to 1,048,576 positions")
     p.add_argument("--prefill", type=int, help="Prompt batch size in tokens (1-512)")
     p.add_argument("--expand-mb", type=int, default=0, help="MiB budget for selected expanded GPU weights")
     p.add_argument("--semantic", action="store_true", help="Index documents and saved memories with local Vidya vectors")
@@ -808,6 +827,9 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu,
                     prefill=args.prefill, expand_mb=args.expand_mb)
+    if args.million:
+        from sparse_context import extend
+        extend(engine)
     if args.host not in ("127.0.0.1", "localhost") and not args.api_key:
         raise SystemExit("Binding to a non-loopback host requires --api-key or VIDYA_API_KEY.")
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:

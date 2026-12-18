@@ -108,7 +108,7 @@ class TimelinePrefix(MediaPrefix):
 def media(row, root, device, maximum=4):
     def resolve(name):
         path = (root / name).resolve()
-        if not path.is_relative_to(root) or path.stat().st_size > 16_000_000:
+        if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 16_000_000:
             raise ValueError("Media must stay under the dataset folder and fit 16 MB")
         return path
 
@@ -197,6 +197,7 @@ def main():
         parser.add_argument("--"+key, required=True, type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu")
     parser.add_argument("--scene-state", type=Path, help="Persist tracking state for ordered inference clips")
+    parser.add_argument("--stream", action="store_true", help="Read timeline packets on stdin. --rows names the media directory")
     parser.add_argument("--timeline", action="store_true", help="Train a question-conditioned audiovisual adapter")
     parser.add_argument("--train", action="store_true")
     parser.add_argument("--batch", type=int, default=4, help="Gradient accumulation batch size for training")
@@ -237,6 +238,13 @@ def main():
         optimizer.zero_grad(set_to_none=True)
     if args.scene_state and (args.train or not timeline):
         parser.error("--scene-state is only for timeline inference")
+    if args.stream:
+        if args.train or not timeline or args.scene_state or not args.rows.is_dir():
+            parser.error("--stream requires a timeline adapter, --rows DIRECTORY and no training or persistence")
+        import sys
+        from continuous import consume
+        return consume(sys.stdin, args.rows.resolve(), args.device, net, encoder, tok,
+                       lambda row: print(json.dumps(row), flush=True))
     from world import Scene, describe, regions, update
     scene = Scene(args.scene_state) if args.scene_state else None
 
