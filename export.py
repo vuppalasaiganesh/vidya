@@ -17,7 +17,22 @@ FORMAT = "vidya-weights-v1"
 MODES = ("fp16", "int8", "int4")
 
 
-def pack(weight, mode):
+def pack(weight, mode, *, tile_elements=8_388_608):
+    # Bound temporary FP32 quantization buffers even for wide output matrices.
+    if weight.ndim == 2 and mode in ("int4", "int8") and weight.numel() > tile_elements:
+        if weight.size(1) % 64 or tile_elements < 64:
+            raise ValueError("Expected group-64 aligned weights and a positive tile budget")
+        tile = tile_elements // 64 * 64
+        rows = weight.numel() // 64
+        bits = 4 if mode == "int4" else 8
+        codes = torch.empty((rows, bits*8), dtype=torch.uint8 if bits==4 else torch.int8, device=weight.device)
+        scales = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+        for start in range(0, weight.numel(), tile):
+            part = pack(weight.reshape(-1)[start:start+tile].reshape(-1,64), mode, tile_elements=tile)
+            span = slice(start//64, start//64 + part["codes"].size(0))
+            codes[span].copy_(part["codes"])
+            scales[span].copy_(part["scales"])
+        return dict(codes=codes, scales=scales)
     if mode not in MODES or not torch.isfinite(weight).all():
         raise ValueError("Unsupported precision or non-finite weights")
     if weight.ndim == 1:

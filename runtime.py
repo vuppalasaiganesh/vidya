@@ -108,6 +108,8 @@ def session(args):
             raise RuntimeError("Multi-GPU training needs bfloat16 GPUs (A100, H100, L4, RTX 30/40). "
                                "On T4 or P100, train on one GPU.")
         data = Corpus(args.data, verify=args.verify)
+        if data.name.startswith(("13b", "31b")) and (not getattr(args, "allow_large", False) or world < 2):
+            raise ValueError("Large profiles require --allow-large and a multi-GPU launch")
         if data.name.startswith("8b") and (not args.allow_8b or world < 2):
             raise ValueError("8B requires --allow-8b and a multi-GPU launch")
         if world > 1:
@@ -125,6 +127,7 @@ def common(parser):
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--verify", action="store_true", help="Hash all shards on each worker")
     parser.add_argument("--allow-8b", action="store_true")
+    parser.add_argument("--allow-large", action="store_true", help="Enable profiles above 8B")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     parser.add_argument("--no-recompute", action="store_true",
                         help="Keep activations instead of recomputing them; faster for small models")

@@ -16,7 +16,8 @@ def distance(track, box, now):
     return math.hypot(x + dx*dt - a, y + dy*dt - b) + .25*(abs(w-c)+abs(h-d))
 
 
-def update(state, now, detections):
+def update(state, now, detections, camera=None):
+    from spatial import point, relations, scalar
     if (type(now) not in (int, float) or not 0 <= now < 1e12
             or now <= state.get("at", -1) or not isinstance(detections, list) or len(detections) > 64):
         raise ValueError("Use increasing seconds and up to 64 detections")
@@ -24,7 +25,7 @@ def update(state, now, detections):
     next_id = state.get("next", 1)
     edges = []
     for i, obj in enumerate(detections):
-        if not isinstance(obj, dict) or set(obj) != {"label", "box"}:
+        if not isinstance(obj, dict) or set(obj) not in ({"label", "box"}, {"label", "box", "depth_m"}):
             raise ValueError("Expected label and box")
         label, box = obj["label"], obj["box"]
         if not isinstance(label, str) or not re.fullmatch(r"[\w -]{1,40}", label) or not label.strip():
@@ -33,6 +34,8 @@ def update(state, now, detections):
                 any(type(v) not in (int, float) or not 0 <= v <= 1 for v in box)
                 or min(box[2:]) <= 0):
             raise ValueError("Use normalized center x, center y, width and height")
+        if "depth_m" in obj and (not scalar(obj["depth_m"]) or obj["depth_m"] <= 0):
+            raise ValueError("Use positive depth in meters")
         for t in tracks:
             if now-t["at"] <= 5 and t["label"] == label:
                 cost = distance(t, box, now)
@@ -54,7 +57,11 @@ def update(state, now, detections):
         else:
             ident, speed, kind = next_id, [0., 0.], "entered"
             next_id += 1
-        current.append(dict(obj, id=ident, at=now, velocity=speed, missing=False))
+        track = dict(obj, id=ident, at=now, velocity=speed, missing=False)
+        xyz = point(obj["box"], obj.get("depth_m"), camera)
+        if xyz:
+            track["xyz"] = xyz
+        current.append(track)
         if kind != "stable":
             events.append(dict(id=ident, change=kind))
     for t in tracks:
@@ -66,7 +73,7 @@ def update(state, now, detections):
                 events.append(dict(id=t["id"], change="lost"))
         else:
             events.append(dict(id=t["id"], change="expired"))
-    return dict(at=now, next=next_id, tracks=current, events=events)
+    return dict(at=now, next=next_id, tracks=current, events=events, relations=relations(current, tracks))
 
 
 def regions(rgb, background):
@@ -114,9 +121,9 @@ class Scene:
         row = self.db.execute("SELECT data FROM scene WHERE id=1").fetchone()
         return json.loads(row[0]) if row else {}
 
-    def observe(self, at, detections):
+    def observe(self, at, detections, camera=None):
         prior = self.snapshot()
-        state = update(prior, at, detections)
+        state = update(prior, at, detections, camera)
         return self.commit(prior, state)
 
     def commit(self, prior, state):
@@ -144,7 +151,8 @@ def describe(state):
         elif events.get(t["id"]) in ("entered", "returned"):
             status += ", " + events[t["id"]]
         lines.append(f'{t["label"]} #{t["id"]} {status} at ({x:.2f},{y:.2f})')
-    return "; ".join(lines)
+    from spatial import summary
+    return "; ".join(filter(None, [summary(state), *lines]))
 
 
 if __name__ == "__main__":
@@ -157,7 +165,7 @@ if __name__ == "__main__":
         with args.rows.open() as rows:
             for line in rows:
                 row = json.loads(line)
-                state = scene.observe(row["at"], row["detections"])
+                state = scene.observe(row["at"], row["detections"], row.get("camera"))
                 print(json.dumps(dict(state=state, summary=describe(state))))
     finally:
         scene.close()

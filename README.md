@@ -4,6 +4,8 @@ The [TinyStories pilot](recipes/README.md) has a recorded training run. The new 
 The previous Ollama integration remains in Git history only. This branch contains
 no pretrained weights, downloaded tokenizer, teacher model or hosted inference API.
 
+See [resumable coding, spatial relationships, speculative decoding, private preferences and larger models](SCALE.md).
+
 Explore [sparse million-position inference, rolling native media, symbolic commands, encrypted memory sync and Mac controls](EXTENSIONS.md).
 
 See [adaptive experts, project workspaces, answer checks and inference tuning](PROJECTS.md) and the [capability comparison](PROJECTS.md#capability-comparison).

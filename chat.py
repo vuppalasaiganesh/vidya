@@ -224,6 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         engine = self.server.engine
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
+                  "/preferences.js": ("preferences.js", "text/javascript"),
                   "/chat.js": ("chat.js", "text/javascript"),
                   "/conversation.js": ("conversation.js", "text/javascript"),
                   "/audio_capture.js": ("audio_capture.js", "text/javascript"),
@@ -687,6 +688,9 @@ class Handler(BaseHTTPRequestHandler):
             gen_kw = dict(repetition_penalty=extra["repetition_penalty"]) if extra["repetition_penalty"] != 1.0 else {}
             if prompt_cache is not None:
                 gen_kw["prompt_cache"] = prompt_cache
+            stats = {}
+            if getattr(self.server.engine, "speculate", 0) and not scoped:
+                gen_kw["decode_stats"] = stats
             output = [(direct, "stop")] if direct is not None else self.server.engine.generate(
                     ids + extra["prefill_ids"], limit, temp, event,
                     extra["top_p"], extra["seed"], **gen_kw)
@@ -732,6 +736,11 @@ class Handler(BaseHTTPRequestHandler):
                     chunk({}, **fields)
                 else:
                     meta.update(fields)
+            if stats and not event.is_set():
+                if stream:
+                    chunk({}, vidya_speculation=stats)
+                else:
+                    meta["vidya_speculation"] = stats
             usage = dict(prompt_tokens=len(ids), completion_tokens=count,
                          total_tokens=len(ids)+count)
             if stream:
@@ -788,6 +797,7 @@ if __name__ == "__main__":
     p.add_argument("--dense-gpu", action="store_true", help="Keep expanded FP16 matrices on GPU")
     p.add_argument("--project", help="Named local project with separate memory, history and logs")
     p.add_argument("--exchange", type=Path, help="Existing dedicated folder for explicit Studio file handoffs")
+    p.add_argument("--speculate", type=int, choices=range(9), default=0, help="Greedy prompt lookup draft size")
     p.add_argument("--million", action="store_true", help="Experimental sparse inference up to 1,048,576 positions")
     p.add_argument("--prefill", type=int, help="Prompt batch size in tokens (1-512)")
     p.add_argument("--expand-mb", type=int, default=0, help="MiB budget for selected expanded GPU weights")
@@ -826,7 +836,7 @@ if __name__ == "__main__":
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu,
-                    prefill=args.prefill, expand_mb=args.expand_mb)
+                    prefill=args.prefill, expand_mb=args.expand_mb, speculate=args.speculate)
     if args.million:
         from sparse_context import extend
         extend(engine)

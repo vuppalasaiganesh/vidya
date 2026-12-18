@@ -108,7 +108,7 @@ class PromptCache:
 
 
 class Engine:
-    def __init__(self, root, threads=4, device="cpu", dense=False, *, prefill=None, expand_mb=0):
+    def __init__(self, root, threads=4, device="cpu", dense=False, *, prefill=None, expand_mb=0, speculate=0):
         root = Path(root)
         info = json.loads((root / "bundle.json").read_text())
         self.profile, self.mode = info["profile"], info["precision"]
@@ -133,6 +133,9 @@ class Engine:
             raise ValueError("Choose a prefill batch between 1 and 512")
         if type(expand_mb) is not int or expand_mb < 0 or (expand_mb and (not gpu or dense)):
             raise ValueError("Use a nonnegative expansion budget with packed GPU inference")
+        if type(speculate) is not int or not 0 <= speculate <= 8:
+            raise ValueError("Choose 0 to 8 speculative tokens")
+        self.speculate = speculate
         remaining = expand_mb * 1024**2
         self.expanded_bytes = 0
         if dense and not gpu:
@@ -167,7 +170,7 @@ class Engine:
         self.cos, self.sin = (t.to(self.device) for t in rope_tables(c))
 
     @torch.inference_mode()
-    def forward(self, ids, cache, start, features=False, *, capacity=None, project_logits=True):
+    def forward(self, ids, cache, start, features=False, *, capacity=None, project_logits=True, all_logits=False):
         c, w = self.cfg, self.weights
         end = start + len(ids)
         capacity = c.context if capacity is None else capacity
@@ -230,6 +233,8 @@ class Engine:
         if not project_logits:
             return None
         head = w["tokens.weight"] if c.tied else w["head.weight"]
+        if all_logits:
+            return head(norm(x, "norm.weight")).float()
         return head(norm(x[-1:], "norm.weight"))[0].float()
 
     @torch.inference_mode()
@@ -262,7 +267,7 @@ class Engine:
             probs = torch.zeros_like(probs).scatter(0, order, ranked.masked_fill(~keep, 0))
         return torch.multinomial(probs, 1, generator=generator).item()
 
-    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0, prompt_cache=None):
+    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0, prompt_cache=None, decode_stats=None):
         if not ids or maximum < 1 or len(ids) > self.cfg.context:
             raise ValueError("Expected a nonempty prompt and a positive output budget")
         maximum = min(maximum, self.cfg.context - len(ids) + 1)
@@ -282,11 +287,16 @@ class Engine:
                                   project_logits=start+batch >= len(ids))
         if prompt_cache is not None and cache is prompt_cache.layers:
             prompt_cache.ready = True
+        lookup, pending = None, []
+        if (getattr(self, "speculate", 0) and not temperature and repetition_penalty == 1
+                and not getattr(self, "sparse", False) and maximum >= 4):
+            from speculation import Lookup
+            lookup = Lookup(ids, self.speculate)
         for i in range(maximum):
             if cancelled.is_set():
                 return
-            token = self.pick(logits, temperature, top_p, generator, seen=output,
-                              repetition_penalty=repetition_penalty)
+            token = pending.pop(0) if pending else self.pick(
+                logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty)
             stop = token == self.eos
             if not stop:
                 output.append(token)
@@ -299,4 +309,15 @@ class Engine:
             yield delta, ("stop" if stop else "length") if final else None
             if final or cancelled.is_set():
                 return
-            logits = self.forward([token], cache, len(ids)+i, capacity=capacity)
+            draft = lookup.append(token, 0 if pending else maximum-i-2) if lookup else []
+            if pending:
+                continue
+            if draft:
+                scores = self.forward([token, *draft], cache, len(ids)+i, capacity=capacity, all_logits=True)
+                pending = lookup.verify(draft, scores.argmax(-1).tolist())
+                # Rejected KV entries are beyond the valid prefix and overwritten next batch.
+                if decode_stats is not None:
+                    decode_stats.update(proposed=lookup.proposed, accepted=lookup.accepted, batches=lookup.batches)
+                del scores
+            else:
+                logits = self.forward([token], cache, len(ids)+i, capacity=capacity)

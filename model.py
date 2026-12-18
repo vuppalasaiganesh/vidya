@@ -64,6 +64,9 @@ class Imported(Config):
 
 
 FULL = Config()
+# Keep the same vocabulary, 128-wide heads, tied output and group-64 projections.
+LARGE = Config(width=5120, layers=40, heads=40, kv_heads=8, hidden=16384)
+XL = Config(width=6144, layers=60, heads=48, kv_heads=8, hidden=22528)
 PILOT = Config(vocab=4096, width=512, layers=8, heads=8,
                kv_heads=2, hidden=1536, context=256, rope_theta=10000.0)
 # Stepping stones that train on free GPUs (see TRAINING_PLAN.md).

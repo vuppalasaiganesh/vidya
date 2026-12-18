@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--base", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    variants = sorted(n for n in CONFIGS if "-" in n and not n.startswith("8b"))
+    variants = sorted(n for n in CONFIGS if n.startswith(("pilot-", "small-", "base-")))
     parser.add_argument("--profile", choices=variants, required=True)
     args = parser.parse_args()
     source = Corpus(args.data)

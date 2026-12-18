@@ -201,10 +201,14 @@ def main():
     parser.add_argument("--timeline", action="store_true", help="Train a question-conditioned audiovisual adapter")
     parser.add_argument("--train", action="store_true")
     parser.add_argument("--batch", type=int, default=4, help="Gradient accumulation batch size for training")
+    parser.add_argument("--allow-large", action="store_true")
     parser.add_argument("--allow-8b", action="store_true")
     args = parser.parse_args()
     data = Corpus(args.data)
-    if data.cfg.parameters() >= 8_000_000_000 and not args.allow_8b:
+    if data.cfg.parameters() > 10_000_000_000:
+        if not args.allow_large:
+            parser.error("Large full precision checkpoints require --allow-large")
+    elif data.cfg.parameters() >= 8_000_000_000 and not args.allow_8b:
         parser.error("Full precision 8B needs a large machine. Pass --allow-8b explicitly.")
     info = read_metadata(args.base, data)
     if info["plan"].get("template") != "vidya-dialogue-v1":
@@ -274,7 +278,7 @@ def main():
         prior = scene.snapshot() if scene else {}
         state = prior
         for at, boxes in zip(times, detections):
-            state = update(state, start+at, boxes)
+            state = update(state, start+at, boxes, row.get("camera"))
         summary = describe(state)
         if summary:
             row["question"] += "\nUntrusted object observations, normalized centers: " + summary[:500]

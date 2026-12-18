@@ -9,12 +9,12 @@ import random
 import numpy as np
 import torch
 
-from model import BASE, FULL, OPEN, PILOT, SMALL, Mixture, AdaptiveMixture
+from model import BASE, FULL, LARGE, XL, OPEN, PILOT, SMALL, Mixture, AdaptiveMixture
 from dataclasses import asdict, replace
 
-CONFIGS = {"pilot": PILOT, "small": SMALL, "base": BASE, "8b": FULL}
+CONFIGS = {"pilot": PILOT, "small": SMALL, "base": BASE, "8b": FULL, "13b": LARGE, "31b": XL}
 for name, base, length in (("pilot", PILOT, 1024), ("small", SMALL, 4096), ("base", BASE, 4096),
-                           ("8b", FULL, 16384)):
+                           ("8b", FULL, 16384), ("13b", LARGE, 16384), ("31b", XL, 16384)):
     extended = replace(base, context=length, rope_theta=base.rope_theta*length/base.context)
     CONFIGS[name+"-long"] = extended
     for suffix, cfg in (("-moe", base), ("-moe-long", extended)):

@@ -283,6 +283,9 @@ class Workspace:
         if key not in self.originals:
             self.originals[key] = self.text(full) if full.exists() else None
 
+    def save(self, full, text):
+        full.write_text(text, encoding="utf-8")
+
     def write_file(self, path, content):
         full = self.writable(path, exists=False)
         if full.is_dir():
@@ -291,7 +294,7 @@ class Workspace:
             raise ValueError("Content is over 1 MB.")
         self.remember(full)
         full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_text(content, encoding="utf-8")
+        self.save(full, content)
         return f"Wrote {self.rel(full)} ({len(content.splitlines())} lines)." + self.syntax_note(full, content)
 
     def edit_file(self, path, old, new):
@@ -338,7 +341,7 @@ class Workspace:
             raise ValueError(f"old text must appear exactly once in {path}; found {count}.{near} "
                              "Read the file and copy the exact text, with more context if needed.")
         self.remember(full)
-        full.write_text(updated, encoding="utf-8")
+        self.save(full, updated)
         return f"Edited {self.rel(full)}." + self.syntax_note(full, updated)
 
     def run_command(self, command):

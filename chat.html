@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Vidya · Personal assistant</title>
 <link rel="stylesheet" href="/chat.css">
+<script src="/preferences.js" defer></script>
 <script src="/chat.js" defer></script>
 <script src="/media.js" defer></script>
 <script src="/extras.js" defer></script>
@@ -196,6 +197,9 @@
 <label><input type="checkbox" id="trim" checked>Fit conversation to context</label>
 <label><input type="checkbox" id="smart" checked>Prioritize pins and related turns when fitting</label>
 <label>Reply style <select id="styleChoice"><option value="">Default</option><option>Concise</option><option>Step-by-step</option><option>Detailed</option></select></label>
+<label><input type="checkbox" id="usePreferences">Learn reply styles in this browser</label>
+<button type="button" id="forgetPreferences">Clear learned styles</button>
+<small role="status" id="preferenceSummary"></small>
 <button type="button" id="exportChat">Download transcript</button>
 <label><input type="checkbox" id="corrections">Corrections</label>
 <label><input type="checkbox" id="memory" checked>Memory</label>

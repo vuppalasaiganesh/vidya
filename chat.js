@@ -88,7 +88,7 @@ function message(role, text, pinned=false) {
 }
 
 function busy(on) {
-  for (const key of ['trim','smart','verify','predict','ground','styleChoice','exportChat','mode','talk','effort','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
+  for (const key of ['trim','smart','verify','predict','ground','styleChoice','usePreferences','forgetPreferences','exportChat','mode','talk','effort','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -142,7 +142,8 @@ async function stream(job, messages, reply) {
     packed.push(turns.at(-1));
     turns=packed;
   }
-  const style=$('styleChoice').value;
+  job.preference=preferences.choose(messages.at(-1).content,$('styleChoice').value,$('persist').checked);
+  const style=job.preference.style;
   if (style) turns.unshift({role:'system',content:'Preferred reply style is '+style+'. Follow the requested format.'});
   const response = await post('/v1/chat/completions', {
     model: model.id, messages:turns, temperature: Number($('temp').value), stream: true,
@@ -181,6 +182,7 @@ async function stream(job, messages, reply) {
         job.verification=part.vidya_verification;
         showVerification(reply.parentElement,job.verification);
       }
+      if (part.vidya_speculation) job.speculation=part.vidya_speculation;
       if (part.vidya_suggestions) job.suggestions=part.vidya_suggestions;
       if (part.vidya_audit) {
         job.audit = part.vidya_audit;
@@ -229,7 +231,14 @@ form.onsubmit = async event => {
       const timing=document.createElement('small');
       timing.textContent='First text '+((job.first-job.started)/1000).toFixed(2)+' s · Total '+
         ((performance.now()-job.started)/1000).toFixed(2)+' s · Prompt batch '+model.prefill;
+      if (job.speculation) {
+        const {accepted,proposed}=job.speculation;
+        timing.textContent+=' · '+accepted+'/'+proposed+' draft tokens matched';
+      }
       reply.parentElement.append(timing);
+    }
+    if (job.preference?.style && !job.preference.selected && job.preference.topic) {
+      $('status').textContent+=' Applied learned style · '+job.preference.style+'.';
     }
     if (job.omitted) $('status').textContent+=' '+job.omitted+' older exchanges left out of the model context.';
     if (job.context?.recalled) $('status').textContent+=' Recalled '+job.context.recalled+' earlier exchanges.';
@@ -243,7 +252,10 @@ form.onsubmit = async event => {
       catch { $('status').textContent = 'Local speech playback unavailable.'; }
     }
     if ($('persist').checked) {
-      try { await saveChat(); }
+      try {
+        await saveChat();
+        if (!job.stopped && job.reason==='stop') preferences.learn(job.preference);
+      }
       catch { $('status').textContent = 'Browser storage unavailable. This exchange was not saved.'; }
     }
   } catch (err) {
@@ -480,6 +492,7 @@ function returnToChat(dialog, text) {
 }
 fetch('/v1/models').then(r => r.json()).then(({data}) => {
   model = data[0];
+  preferences.init(model.project_key);
   $('projectFiles').hidden=!model.exchange;
   if (model.project) document.title=model.project+' · Vidya';
   $('model').textContent = (model.project?model.project+' · ':'')+model.id+(model.sparse?' · Sparse 1M':'')+' · '+model.precision.toUpperCase()+' · '+(model.device==='mps'?'Metal':model.device.toUpperCase())+(model.semantic?' · Hybrid search':'');
