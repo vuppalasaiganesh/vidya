@@ -34,13 +34,14 @@ from safety import Guard, screen
 
 SYSTEM = """You are Vidya, a capable assistant that gets real work done with tools.
 Work step by step: understand the request, gather what you need, act, check the result, then report.
+When the user's request has spelling, wording or grammar mistakes, understand their intended meaning automatically without pedantry.
 Before changes that are hard to undo or affect other people or money, explain the plan in one or two
 sentences; the person approves those actions. Prefer read-only checks first. For cloud work, read the
 current state, prepare changes with aws_plan, and apply them one at a time. If something fails, say so
 and suggest the next step. Keep the final answer short: what you did, what you found, what is left."""
 
 
-def build(args, cleanups=None):
+def build(args, cleanups=None, brain=None):
     tools, notes = [], None
     cleanup_list = cleanups if cleanups is not None else []
     if args.web:
@@ -120,7 +121,8 @@ def build(args, cleanups=None):
         artist = Artist(art, select_device("auto")) if art else None
         vgen = LocalVideoGen(args.video_model) if getattr(args, "video_model", None) else None
         tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model),
-                        artist=artist, video_gen=vgen, speech_voice=getattr(args, "voice", None)).tools()
+                        artist=artist, video_gen=vgen, speech_voice=getattr(args, "voice", None),
+                        brain=brain).tools()
     if getattr(args, "math", False):
         from boost import compute_tool
         tools.append(compute_tool())
@@ -179,16 +181,22 @@ def main():
     p.add_argument("--minutes", type=float, default=60)
     p.add_argument("--log", type=Path, default=Path("~/.vidya/audit.jsonl"))
     args = p.parse_args()
-    refusal = screen(args.task)
+    import director
+    prompt_info = director.analyze_prompt(args.task)
+    refusal = screen(args.task) or screen(prompt_info["corrected"])
     if refusal:
         raise SystemExit(refusal)
     cleanups = []
     try:
-        tools = build(args, cleanups=cleanups)
+        from research import brain_for
+        brain = brain_for(args.bundle)
+        tools = build(args, cleanups=cleanups, brain=brain)
         auto = tuple(a for a in args.auto.split(",") if a) + (("network",) if args.web else ())
         policy = Guard(allow=("read", *auto), ask=terminal_ask, log=args.log.expanduser(), seconds=args.minutes * 60)
-        from research import brain_for
-        out = run(brain_for(args.bundle), SYSTEM, args.task, tools, policy, steps=args.steps, emit=printer,
+        goal = args.task
+        if prompt_info["changed"]:
+            goal = f"{args.task}\n[Clarified wording: {prompt_info['corrected']}]"
+        out = run(brain, SYSTEM, goal, tools, policy, steps=args.steps, emit=printer,
                   plan=getattr(args, "plan", False))
         print(f"\n{out['stopped']} after {out['steps']} steps.\n{out['answer']}")
         if policy.flagged:

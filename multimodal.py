@@ -15,7 +15,7 @@ from corpus import Corpus
 from finetune import encode
 from inference import prompt_ids
 from local_media import picture
-from model import Vidya
+from model import Vidya, rotate, route
 from runtime import read_metadata, restore
 
 
@@ -77,19 +77,62 @@ def media(row, root, device):
     return frames, audio
 
 
-@torch.no_grad()
+def _step_cached(net, x, cache, start):
+    """Run Vidya blocks over `x` starting at position `start` with per-layer KV caching."""
+    b, t, d = x.shape
+    c = net.c
+    end = start + t
+    cos = net.cos[start:end]
+    sin = net.sin[start:end]
+    for i, block in enumerate(net.blocks):
+        parts = block.qkv(block.norm1(x)).split((d, block.k, block.k), -1)
+        q, k, v = [p.view(b, t, -1, d // c.heads).transpose(1, 2) for p in parts]
+        if c.qk_norm:
+            q, k = block.q_norm(q), block.k_norm(k)
+        c_t, s_t = cos.to(q.dtype), sin.to(q.dtype)
+        q, k = rotate(q, c_t, s_t), rotate(k, c_t, s_t)
+        if i in cache:
+            prev_k, prev_v = cache[i]
+            k = torch.cat((prev_k, k), dim=2)
+            v = torch.cat((prev_v, v), dim=2)
+        cache[i] = (k, v)
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=(t > 1 and start == 0), enable_gqa=True)
+        x = x + block.out(attn.transpose(1, 2).reshape(b, t, d))
+        if c.experts > 1:
+            y = block.norm2(x)
+            update, _ = route(y, block.router(y), c.top_k, lambda j, z: block.experts[j](z), False)
+            x = x + update
+        else:
+            gate, value = block.up(block.norm2(x)).chunk(2, -1)
+            x = x + block.down(F.silu(gate) * value)
+    head = net.tokens.weight if c.tied else net.head.weight
+    return F.linear(net.norm(x[:, -1:]), head)
+
+
+@torch.inference_mode()
 def answer(net, prefix, tok, question, limit=64):
     ids = prompt_ids([dict(role="user", content=question)], tok)
     room = net.c.context - prefix.size(1) - len(ids)
     if room < 1:
         raise ValueError("Shorten the prompt")
+    eos = tok.token_to_id("<eos>")
+    steps = min(room, limit)
+    emb = net.tokens(torch.tensor([ids], device=prefix.device))
+    x = torch.cat((prefix.to(emb), emb), dim=1)
+    cache = {}
+    logits = _step_cached(net, x, cache, 0)
+    pos = x.size(1)
     result = []
-    for _ in range(min(room, limit)):
-        seq = torch.tensor([ids + result], device=prefix.device)
-        token = net(seq, prefix=prefix, last_only=True)[0, -1].argmax().item()
-        if token == tok.token_to_id("<eos>"):
+    for _ in range(steps):
+        token = logits[0, -1].argmax().item()
+        if token == eos:
             break
         result.append(token)
+        if len(result) == steps:
+            break
+        step_x = net.tokens(torch.tensor([[token]], device=prefix.device))
+        logits = _step_cached(net, step_x, cache, pos)
+        pos += 1
     return tok.decode(result)
 
 
@@ -99,6 +142,7 @@ def main():
         parser.add_argument("--"+key, required=True, type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu")
     parser.add_argument("--train", action="store_true")
+    parser.add_argument("--batch", type=int, default=4, help="Gradient accumulation batch size for training")
     parser.add_argument("--allow-8b", action="store_true")
     args = parser.parse_args()
     data = Corpus(args.data)
@@ -124,6 +168,11 @@ def main():
         encoder.load_state_dict(saved["encoder"])
         encoder.eval()
     steps = 0
+    accum = 0
+    batch_size = max(1, int(args.batch))
+    accum_loss = 0.0
+    if args.train:
+        optimizer.zero_grad(set_to_none=True)
     with args.rows.open() as rows:
         for line in rows:
             if not line.strip():
@@ -131,23 +180,38 @@ def main():
             row = json.loads(line)
             inputs = media(row, args.rows.resolve().parent, args.device)
             if not args.train:
-                with torch.no_grad():
+                with torch.inference_mode():
                     print(answer(net, encoder(*inputs), tok, row["question"]))
                 continue
-            optimizer.zero_grad(set_to_none=True)
             prefix = encoder(*inputs)
             messages = [dict(role="user", content=row["question"]),
                         dict(role="assistant", content=row["answer"])]
             pair, _ = encode(messages, tok, data.cfg.context - prefix.size(1))
             x, y = pair.to(args.device).long()
             logits = net(x[None], prefix=prefix)[0, prefix.size(1):]
-            loss = F.cross_entropy(logits, y, ignore_index=-100)
+            loss = F.cross_entropy(logits, y, ignore_index=-100) / batch_size
             loss.backward()
-            nn.utils.clip_grad_norm_(encoder.parameters(), 1., error_if_nonfinite=True)
-            optimizer.step()
-            steps += 1
-            if steps == 1 or steps % 100 == 0:
-                print(json.dumps(dict(step=steps, loss=loss.item())), flush=True)
+            accum += 1
+            accum_loss += loss.item()
+            if accum >= batch_size:
+                nn.utils.clip_grad_norm_(encoder.parameters(), 1., error_if_nonfinite=True)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                steps += 1
+                if steps == 1 or steps % 100 == 0:
+                    print(json.dumps(dict(step=steps, loss=accum_loss)), flush=True)
+                accum = 0
+                accum_loss = 0.0
+    if args.train and accum > 0:
+        scale = batch_size / accum
+        for p in encoder.parameters():
+            if p.grad is not None:
+                p.grad.mul_(scale)
+        nn.utils.clip_grad_norm_(encoder.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        steps += 1
+        print(json.dumps(dict(step=steps, loss=accum_loss * scale)), flush=True)
     if args.train:
         if not steps:
             parser.error("Empty training set")

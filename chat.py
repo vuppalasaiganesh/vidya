@@ -331,9 +331,13 @@ class Handler(BaseHTTPRequestHandler):
                               "steps 1-60 and auto drawn from write, exec.")
         if set(auto) - set(getattr(self.server, "agent_auto", ())):
             return self.error("Server has not granted this automatic action.", 403)
-        refusal = screen(task)
+        import director
+        prompt_info = director.analyze_prompt(task)
+        refusal = screen(task) or screen(prompt_info["corrected"])
         if refusal:
             return self.error(refusal, 403)
+        run_task = (f"{task}\n[Clarified wording: {prompt_info['corrected']}]"
+                    if prompt_info["changed"] else task)
         if mode in ("code", "team") and self.server.workspace is None:
             return self.error("Start chat.py with --workspace PROJECT to enable coding agents.", 403)
         if mode == "computer" and not self.server.computer:
@@ -362,7 +366,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.approvals.pop(ident, None)
         try:
             self.headers_for(200, "application/x-ndjson")
-            emit(dict(type="start", mode=mode))
+            start_evt = dict(type="start", mode=mode)
+            if prompt_info["changed"]:
+                start_evt["prompt_fixes"] = dict(
+                    original=prompt_info["original"],
+                    corrected=prompt_info["corrected"],
+                    fixes=prompt_info["fixes"],
+                )
+            emit(start_evt)
             brain = LocalBrain(self.server.engine)
             policy = Guard(allow=("read", *auto), ask=ask, log=self.server.audit)
             if read_only and mode != "code":
@@ -372,16 +383,16 @@ class Handler(BaseHTTPRequestHandler):
                 describe = ((lambda png, q: self.server.media.describe(png, q)["text"])
                             if self.server.media.vision else None)
                 out = Computer(brain, backend(), policy, self.server.computer_apps, describe).solve(
-                    task, steps, event, emit)
+                    run_task, steps, event, emit)
             else:
                 from coding import CodingAgent, Workspace
                 ws = Workspace(self.server.workspace)
                 if mode == "code":
-                    out = CodingAgent(brain, ws, policy).solve(task, None if read_only else test, steps,
+                    out = CodingAgent(brain, ws, policy).solve(run_task, None if read_only else test, steps,
                         event=event, emit=emit, write=not read_only, execute=not read_only)
                 else:
                     from team import Team
-                    out = Team(brain, ws, policy).solve(task, test, steps=steps, event=event, emit=emit)
+                    out = Team(brain, ws, policy).solve(run_task, test, steps=steps, event=event, emit=emit)
             emit(dict(type="done", stats=out.get("stats"), stopped=out["stopped"], steps=out["steps"], answer=out["answer"],
                       diff=out.get("diff", ""), checks=out.get("checks", []),
                       check=out.get("check"), issues=out.get("issues", [])))
@@ -444,6 +455,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error("Review and approve a corrected answer first.")
                 record(self.server.library, body.get("prompt"), body.get("answer"))
                 return self.reply({"saved": True})
+            if self.path == "/director/analyze":
+                prompt = body.get("prompt")
+                mode = body.get("mode", "general")
+                seconds = body.get("seconds", 12)
+                if (not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 4000
+                        or mode not in ("general", "image", "video")
+                        or type(seconds) is not int or not 1 <= seconds <= 60):
+                    return self.error("Send prompt (1-4000 chars), mode general|image|video and optional seconds 1-60.")
+                import director
+                if mode == "video":
+                    result = director.plan_story(prompt, seconds=seconds, narration=body.get("narration"))
+                elif mode == "image":
+                    result = director.build_visual_spec(prompt)
+                else:
+                    result = director.analyze_prompt(prompt)
+                return self.reply(result)
             if self.path == "/art":
                 if not self.server.lock.acquire(blocking=False):
                     return self.error("Wait for the current operation.", 429)
@@ -527,13 +554,24 @@ class Handler(BaseHTTPRequestHandler):
             pins = settings.pop("pins", [])
             verify_reply = settings.pop("verify", False)
             predict = settings.pop("predict", False)
-            if any(type(flag) is not bool for flag in (smart, verify_reply, predict)):
-                raise ValueError("smart, verify and predict must be boolean.")
+            polish = settings.pop("polish", False)
+            if any(type(flag) is not bool for flag in (smart, verify_reply, predict, polish)):
+                raise ValueError("smart, verify, predict and polish must be boolean.")
             if not isinstance(pins, list):
                 raise ValueError("pins must be a list.")
             local = options(settings)
             if local["ground"] and not getattr(self.server, "online", False):
                 return self.error("Start with --web or uncheck Wikipedia in Chat settings.", 403)
+            prompt_fixes = None
+            if polish and isinstance(body.get("messages"), list) and body["messages"]:
+                last_msg = body["messages"][-1]
+                if isinstance(last_msg, dict) and last_msg.get("role") == "user" and isinstance(last_msg.get("content"), str):
+                    import director
+                    fix_info = director.analyze_prompt(last_msg["content"])
+                    if fix_info["changed"]:
+                        body = dict(body, messages=[*body["messages"][:-1], dict(last_msg, content=fix_info["corrected"])])
+                        prompt_fixes = dict(original=fix_info["original"], corrected=fix_info["corrected"],
+                                            fixes=fix_info["fixes"])
             ids, limit, temp, stream, extra = request_args(body, self.server.engine, trim, smart=smart, pins=pins)
         except sqlite3.Error:
             return self.error("Local storage unavailable.", 500)
@@ -554,10 +592,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if stream:
                 self.headers_for(200, "text/event-stream")
-                chunk({"role": "assistant"}, **(
-                    {"vidya_context": extra["context_info"]} if extra["context_info"] else {}))
-            elif extra["context_info"]:
-                meta["vidya_context"] = extra["context_info"]
+                extra_init = {}
+                if extra["context_info"]:
+                    extra_init["vidya_context"] = extra["context_info"]
+                if prompt_fixes:
+                    extra_init["vidya_prompt_fixes"] = prompt_fixes
+                chunk({"role": "assistant"}, **extra_init)
+            else:
+                if extra["context_info"]:
+                    meta["vidya_context"] = extra["context_info"]
+                if prompt_fixes:
+                    meta["vidya_prompt_fixes"] = prompt_fixes
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
             explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")

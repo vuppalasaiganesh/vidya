@@ -7,13 +7,16 @@ Turns Vidya into a hands-free spoken assistant:
 * Listens via microphone (ffmpeg/sox) + faster-whisper (`LocalMedia.transcribe`) or
   typed fallback when no microphone/speech model is configured.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 from agents import run as agent_run
+from senses import _play_audio
 
 STOP_PHRASES = {"stop", "exit", "quit", "goodbye", "bye vidya", "stop listening"}
 VOICE_SYSTEM = (
@@ -23,25 +26,55 @@ VOICE_SYSTEM = (
 )
 
 
+def _humanize_inline_code(m):
+    tok = m.group(1)
+    # Preserve filenames with extensions (e.g. app.py), humanize snake_case identifiers.
+    if "." in tok:
+        return tok
+    if "_" in tok and re.fullmatch(r"[A-Za-z0-9_]+", tok):
+        return tok.replace("_", " ")
+    return tok
+
+
 def naturalize_for_speech(text, max_chars=2500):
     """Strip markdown syntax, code blocks, and raw URLs so text sounds natural aloud."""
     s = str(text or "")
     s = re.sub(r"```[\s\S]*?```", " I have prepared the code snippet in the console. ", s)
-    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"`([^`]+)`", _humanize_inline_code, s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", "", s)
     s = re.sub(r"^#{1,6}\s+", "", s, flags=re.M)
     s = re.sub(r"^\s*[-*•]\s+", "", s, flags=re.M)
     s = re.sub(r"[*_~]+", "", s)
+    s = re.sub(r"\be\.g\.,?\s*", "for example, ", s, flags=re.I)
+    s = re.sub(r"\bi\.e\.,?\s*", "that is, ", s, flags=re.I)
+    s = re.sub(r"\bvs\.\s*", "versus ", s, flags=re.I)
+    s = re.sub(r"\betc\.", "et cetera", s, flags=re.I)
     s = re.sub(r"\s+", " ", s).strip()
     if len(s) > max_chars:
         s = s[:max_chars].rsplit(" ", 1)[0] + "."
     return s
 
 
+_NON_SPLIT_ABBR = re.compile(r"\b(?:Dr|Mr|Mrs|Ms|Prof|St|Sr|Jr)\.$")
+
+
 def split_sentences(text):
-    parts = re.split(r"(?<=[.!?])\s+", naturalize_for_speech(text))
-    return [p.strip() for p in parts if p.strip()]
+    clean = naturalize_for_speech(text)
+    if not clean:
+        return []
+    # Avoid splitting inside decimals (3.14) or honorific abbreviations (Dr. Rao).
+    raw = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", clean)
+    out = []
+    for piece in raw:
+        piece = piece.strip()
+        if not piece:
+            continue
+        if out and _NON_SPLIT_ABBR.search(out[-1]):
+            out[-1] = f"{out[-1]} {piece}"
+        else:
+            out.append(piece)
+    return out
 
 
 class VoiceAgent:
@@ -56,12 +89,37 @@ class VoiceAgent:
         self.play = play
         self.system = system
         self.history = []
+        self.cancel_event = threading.Event()
 
     def speak_reply(self, text):
         spoken = naturalize_for_speech(text)
         if not spoken:
             return None
-        return self.senses.speak(spoken, voice=self.voice, play=self.play)
+        if not self.play:
+            return self.senses.speak(spoken, voice=self.voice, play=False)
+        sentences = split_sentences(text)
+        if len(sentences) <= 1:
+            return self.senses.speak(spoken, voice=self.voice, play=True)
+        # Overlap synthesis of sentence i+1 with playback of sentence i for low time-to-first-audio.
+        self.cancel_event.clear()
+        last_result = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(self.senses.speak, sentences[0], voice=self.voice, play=False)
+            for idx in range(len(sentences)):
+                if self.cancel_event.is_set():
+                    break
+                res = fut.result()
+                last_result = res
+                next_fut = None
+                if idx + 1 < len(sentences) and not self.cancel_event.is_set():
+                    next_fut = pool.submit(self.senses.speak, sentences[idx + 1], voice=self.voice, play=False)
+                if isinstance(res, str) and res.startswith("Saved speech to "):
+                    path = Path(res.removeprefix("Saved speech to ").strip())
+                    _play_audio(path)
+                    if idx + 1 < len(sentences):
+                        path.unlink(missing_ok=True)
+                fut = next_fut
+        return last_result
 
     def record_audio(self, seconds=6):
         """Record mono 16kHz float32 PCM from the default microphone using ffmpeg."""

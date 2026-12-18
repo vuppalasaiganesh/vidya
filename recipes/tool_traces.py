@@ -259,6 +259,8 @@ def computer_trace(rng):
         kind, _, arg = step.partition(":")
         arg = arg.format(text=text)
         if kind == "click":
+            if not controls.last:
+                t.call("observe")
             t.call("click", element=int(arg))
         elif kind == "type":
             t.call("type_text", text=arg)

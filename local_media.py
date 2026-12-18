@@ -36,12 +36,23 @@ def picture(raw):
         raise ValueError("Use a still JPEG, PNG or WebP up to 12 megapixels.") from exc
 
 
+def _cuda_available():
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
 class LocalMedia:
-    def __init__(self, speech=None, vision=None):
+    def __init__(self, speech=None, vision=None, device="auto", threads=4):
         # A missing tokenizer can trigger a hub lookup in some speech runtimes.
         self.speech = model_path(speech, ("model.bin", "tokenizer.json", "config.json"))
         self.vision = model_path(vision, ("config.json", "tokenizer.json", "preprocessor_config.json"))
+        self.device_pref = device
+        self.threads = max(1, int(threads))
         self.recognizer = self.processor = self.model = None
+        self._vision_device = None
 
     def transcribe(self, raw):
         if not self.speech:
@@ -49,8 +60,16 @@ class LocalMedia:
         audio = samples(raw)
         if self.recognizer is None:
             from faster_whisper import WhisperModel
-            self.recognizer = WhisperModel(self.speech, device="cpu", compute_type="int8",
-                                           local_files_only=True)
+            use_cuda = self.device_pref == "cuda" or (self.device_pref == "auto" and _cuda_available())
+            if use_cuda:
+                try:
+                    self.recognizer = WhisperModel(self.speech, device="cuda", compute_type="float16",
+                                                   local_files_only=True)
+                except Exception:
+                    self.recognizer = None
+            if self.recognizer is None:
+                self.recognizer = WhisperModel(self.speech, device="cpu", compute_type="int8",
+                                               cpu_threads=self.threads, local_files_only=True)
         segments, info = self.recognizer.transcribe(audio, beam_size=3, vad_filter=True)
         text = "".join(segment.text for segment in segments).strip()
         if not text:
@@ -69,15 +88,35 @@ class LocalMedia:
         import torch
         if self.model is None:
             from transformers import AutoProcessor, AutoModelForImageTextToText
+            from gpu_backend import select_device
+            dev = select_device(self.device_pref) if self.device_pref != "cpu" else torch.device("cpu")
+            dtype = torch.float32 if dev.type == "cpu" else torch.float16
+            if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+                dtype = torch.bfloat16
+            attn = "sdpa" if dev.type in ("cuda", "mps") else "eager"
             opts = dict(local_files_only=True, trust_remote_code=False)
             self.processor = AutoProcessor.from_pretrained(self.vision, **opts)
-            self.model = AutoModelForImageTextToText.from_pretrained(
-                self.vision, use_safetensors=True, torch_dtype=torch.float32,
-                attn_implementation="eager", **opts).eval()
+            try:
+                model = AutoModelForImageTextToText.from_pretrained(
+                    self.vision, use_safetensors=True, torch_dtype=dtype,
+                    attn_implementation=attn, **opts)
+            except (ValueError, NotImplementedError):
+                model = AutoModelForImageTextToText.from_pretrained(
+                    self.vision, use_safetensors=True, torch_dtype=dtype,
+                    attn_implementation="eager", **opts)
+            self.model = model.to(dev).eval()
+            self._vision_device = dev
         turns = [{"role": "user", "content": [{"type": "image"},
                   {"type": "text", "text": question}]}]
         prompt = self.processor.apply_chat_template(turns, add_generation_prompt=True, tokenize=False)
         inputs = self.processor(text=prompt, images=[image], return_tensors="pt")
+        dev = self._vision_device or getattr(self.model, "device", torch.device("cpu"))
+        model_dtype = getattr(self.model, "dtype", torch.float32)
+        inputs = {
+            k: (v.to(device=dev, dtype=model_dtype) if torch.is_tensor(v) and v.is_floating_point()
+                else v.to(device=dev) if torch.is_tensor(v) else v)
+            for k, v in inputs.items()
+        }
         with torch.inference_mode():
             output = self.model.generate(**inputs, max_new_tokens=limit, do_sample=False)
         result = self.processor.batch_decode(output[:, inputs["input_ids"].shape[1]:],
