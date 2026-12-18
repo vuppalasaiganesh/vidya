@@ -1,0 +1,2 @@
+# Optional private remote queue. POSIX queues use the standard library.
+huggingface_hub>=0.30,<2

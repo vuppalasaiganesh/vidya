@@ -39,6 +39,11 @@ def train(args, rt, data):
         start = previous["step"]
         if previous["cursor"] != start * per_step:
             raise ValueError("Invalid checkpoint sample cursor")
+    until = getattr(args, "until_step", None)
+    if until is None:
+        until = args.steps
+    if not start < until <= args.steps:
+        raise ValueError("Session end must follow the checkpoint and fit the training schedule")
     if not rt.rank:
         args.run.mkdir(parents=True, exist_ok=False)
     rt.barrier()
@@ -52,7 +57,7 @@ def train(args, rt, data):
     if args.resume:
         restore(args.resume, net, opt)
     began, budget = time.monotonic(), args.stop_after_minutes * 60
-    for step in range(start+1, args.steps+1):
+    for step in range(start+1, until+1):
         tick = time.monotonic()
         net.train()
         opt.zero_grad(set_to_none=True)
@@ -81,11 +86,14 @@ def train(args, rt, data):
         tokens = per_step * data.cfg.context
         rt.emit(dict(step=step, loss=mean, grad_norm=norm, lr=lr,
                      tokens_seen=step*tokens, tokens_s=tokens/(time.monotonic()-tick)), log)
-        out_of_time = budget and time.monotonic() - began >= budget
-        if step % args.save_every == 0 or step == args.steps or out_of_time:
+        out_of_time = bool(budget and time.monotonic() - began >= budget)
+        if budget and rt.world > 1:
+            # Every rank must enter the same collective checkpoint calls.
+            out_of_time = bool(rt.sum(torch.tensor(int(out_of_time), device=rt.device)).item())
+        if step % args.save_every == 0 or step == until or out_of_time:
             save(rt, args.run, net, opt, dict(config=asdict(data.cfg), dataset=data.id,
                  step=step, cursor=step*per_step, plan=plan))
-        if step % args.eval_every == 0 or step == args.steps:
+        if not getattr(args, "external_eval", False) and (step % args.eval_every == 0 or step == args.steps):
             metrics = evaluate(rt, net, data, "validation", args.eval_windows)
             rt.emit(dict(metrics, step=step), log)
         if out_of_time and step < args.steps:
@@ -99,6 +107,8 @@ def main():
     common(p)
     p.add_argument("--run", required=True, type=Path, help="New directory, even on resume")
     p.add_argument("--resume", type=Path)
+    p.add_argument("--until-step", type=int, help="End this session without changing the global LR plan")
+    p.add_argument("--external-eval", action="store_true", help="Queue validation on a separate worker")
     for name, default in dict(steps=500, batch=1, accumulate=4, warmup=25,
                               save_every=100, eval_every=100, eval_windows=32).items():
         p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
