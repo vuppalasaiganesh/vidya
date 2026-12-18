@@ -18,6 +18,8 @@ from inference import Engine, prompt_ids
 from artwork import Artist
 from feedback import forget, record
 from grounding import audit_answer
+from conversation import select_context, next_steps
+from verification import verify
 from adaptive import MODES, refine, request_cache
 from safety import STOP_FILE, has_secret, redact, suspicious
 from documents import pdf_pages
@@ -73,7 +75,7 @@ def recent_turns(messages, engine):
     return messages[:offset]+messages[start:], ids, (start-offset)//2
 
 
-def request_args(body, engine, trim=False):
+def request_args(body, engine, trim=False, *, smart=False, pins=None):
     """Validate an OpenAI-compatible request. Returns ids, limit, temperature, stream, extra."""
     if not isinstance(body, dict) or body.get("model") != engine.name:
         raise ValueError(f"Select {engine.name}.")
@@ -136,7 +138,16 @@ def request_args(body, engine, trim=False):
         prefill = "{"
     template = dict(tools=tools if specs else None, choice=choice)
     omitted = 0
-    if trim and not tools:
+    context_info = None
+    if smart:
+        if tools or not trim:
+            raise ValueError("Smart context requires trim and plain chat without tool definitions.")
+        body["messages"], ids, context_info = select_context(
+            body.get("messages"), engine, [] if pins is None else pins, max(128, limit))
+        omitted = context_info["exchanges"] - context_info["kept"]
+    elif pins:
+        raise ValueError("Pins require smart context.")
+    elif trim and not tools:
         body["messages"], ids, omitted = recent_turns(body.get("messages"), engine)
     else:
         ids = prompt_ids(body.get("messages"), engine.tok, **template)
@@ -144,7 +155,7 @@ def request_args(body, engine, trim=False):
     room = engine.cfg.context - len(ids) - len(prefill_ids)
     if room < 1:
         raise ValueError("Conversation is full. Start a new chat or shorten the message.")
-    extra = dict(omitted=omitted, specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
+    extra = dict(context_info=context_info, omitted=omitted, specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
                  stops=stops, top_p=float(top_p), seed=seed, repetition_penalty=float(rep),
                  usage=options.get("include_usage") is True,
                  parallel=body.get("parallel_tool_calls", True),
@@ -512,10 +523,18 @@ class Handler(BaseHTTPRequestHandler):
             trim = settings.pop("trim", False)
             if type(trim) is not bool:
                 raise ValueError("trim must be boolean.")
+            smart = settings.pop("smart", False)
+            pins = settings.pop("pins", [])
+            verify_reply = settings.pop("verify", False)
+            predict = settings.pop("predict", False)
+            if any(type(flag) is not bool for flag in (smart, verify_reply, predict)):
+                raise ValueError("smart, verify and predict must be boolean.")
+            if not isinstance(pins, list):
+                raise ValueError("pins must be a list.")
             local = options(settings)
             if local["ground"] and not getattr(self.server, "online", False):
                 return self.error("Start with --web or uncheck Wikipedia in Chat settings.", 403)
-            ids, limit, temp, stream, extra = request_args(body, self.server.engine, trim)
+            ids, limit, temp, stream, extra = request_args(body, self.server.engine, trim, smart=smart, pins=pins)
         except sqlite3.Error:
             return self.error("Local storage unavailable.", 500)
         except (TypeError, ValueError, RecursionError) as exc:
@@ -535,7 +554,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if stream:
                 self.headers_for(200, "text/event-stream")
-                chunk({"role": "assistant"})
+                chunk({"role": "assistant"}, **(
+                    {"vidya_context": extra["context_info"]} if extra["context_info"] else {}))
+            elif extra["context_info"]:
+                meta["vidya_context"] = extra["context_info"]
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
             explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
@@ -613,12 +635,20 @@ class Handler(BaseHTTPRequestHandler):
                 finish = "tool_calls"
             if errors:
                 meta["vidya_tool_errors"] = errors
-            if local["audit"] and content and not calls and not event.is_set():
-                report = audit_answer(content, evidence)
-                if stream:
-                    chunk({}, vidya_audit=report)
+            if content and not calls and not event.is_set() and (local["audit"] or verify_reply or predict):
+                fields = {}
+                if local["audit"]:
+                    fields["vidya_audit"] = audit_answer(content, evidence)
+                if verify_reply:
+                    fields["vidya_verification"] = verify(content, evidence, question)
+                if predict and question:
+                    fields["vidya_suggestions"] = next_steps(
+                        body["messages"], content, finish, fields.get("vidya_verification"),
+                        fields.get("vidya_audit"))
+                if stream and fields:
+                    chunk({}, **fields)
                 else:
-                    meta["vidya_audit"] = report
+                    meta.update(fields)
             usage = dict(prompt_tokens=len(ids), completion_tokens=count,
                          total_tokens=len(ids)+count)
             if stream:

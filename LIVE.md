@@ -70,7 +70,7 @@ natural timing, low latency, perfect interruption or native audio reasoning.
 | Fast | Answer directly |
 | Auto reasoning | Route by question length, task cues, arithmetic, multiple questions and evidence count. May add a second pass if a draft triggers evidence warnings |
 | Deep reasoning | Request a proposal and a revision before generating the final answer |
-| Fit recent turns | Keep the system message and current request, then fit recent complete pairs. The browser keeps the full conversation and reports omissions |
+| Fit conversation to context | Keep the system message and current request, then fit whole pairs using [context settings](CHAT.md#conversation-assistance). The browser keeps the full conversation and reports omissions |
 | Chat settings | Choose reply style, review settings, save behavior or download a plain text transcript |
 
 Extra passes are local, limited to 112 tokens each in Auto and 192 in Deep.
@@ -89,7 +89,7 @@ repeated prefill. No cross-user or persistent cache is created.
 
 The normal local chat API accepts `"vidya":{"effort":"auto","trim":true}`.
 API defaults are fast with trimming off. The browser defaults to Auto
-with recent-turn fitting on. The response can include vidya_stage,
+with smart context fitting on. The response can include vidya_stage,
 vidya_effort and vidya_omitted. Draft text is never returned as metadata.
 Scoped credentials continue to exclude personal extensions.
 

@@ -42,6 +42,7 @@ function showEvidence(result) {
   if ($('evidence').hidden) return;
   const check=document.createElement('p');
   check.textContent=result.audit;
+  if (result.verification) showVerification(box,result.verification);
   if (result.grounding) showAudit(box,result.grounding);
   box.append(check);
   result.sources.forEach((row,i)=>{

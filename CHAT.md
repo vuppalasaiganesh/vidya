@@ -139,3 +139,65 @@ Deferred checks on the new laptop include
 For a manual check, import a note as a document, ask about one of its
 numbers and inspect the excerpt and warnings. Reopen the saved chat.
 Try transferring a draft to Studio and back without starting a search.
+
+## Conversation assistance
+
+Open **Chat settings** in browser chat. These controls work with an existing
+local model bundle. They do not change weights or increase its context window.
+
+- **Fit conversation to context** and **Prioritize pins and related turns**
+  start enabled. Click **Pin exchange** under a question to prioritize it and
+  its answer. Pins stay with the chat if saving is on. The browser packs
+  pins first, then recent pairs within a 235,000-byte history budget. The
+  server keeps system instructions and the new question, then fits up to
+  32 pins, the last exchange and relevant earlier exchanges. Rare shared
+  terms count more, with extra weight for user wording. Ties favor recency.
+  Selected pairs stay in order. Oversized pairs are skipped and the status
+  reports omissions. Turn off prioritization for a recent suffix only.
+  The selector uses only this conversation. Library and memory remain separate.
+- **Verify calculations, dates and figures** starts enabled. Expand the
+  independent checks below a reply or a Studio research report. Exact
+  fractions check single operations like `3 × 4 = 13` and numeric replies
+  to simple arithmetic questions. The calendar checks weekday names next to
+  ISO dates. Attribution looks for all figures and matching words in one
+  cited passage. These checks run locally without a second model or network
+  request. They can miss mistakes, flag rounding or multi-source summaries,
+  and cannot determine whether a source is truthful. The verifier inspects
+  up to 32,000 characters, 32 excerpts of 8,000 characters and 80 checks.
+  The report shows up to 12 findings with warnings first. Zero checks means
+  no assessment. Research reports always include this check.
+- **Suggest follow-ups** starts off. When enabled, rules rank editable
+  drafts using up to four retained user questions, the reply, warnings
+  and response cutoffs. Click a suggestion to fill the composer or dismiss
+  it. Suggestions never run tools or send messages. Draft choices are
+  ephemeral and drawn from fixed text.
+
+### Personal chat API
+
+For a plain conversation with at least one completed exchange, add this
+field to the request body for `/v1/chat/completions`.
+
+```json
+{"vidya":{"trim":true,"smart":true,"pins":[0],"verify":true,"predict":true}}
+```
+
+Pins are zero-based exchange indices in submitted history, excluding the
+system message. Omit pins for a first turn. Smart fitting requires trimming
+and excludes tool definitions and tool turns. Scoped keys exclude all
+personal extensions. These options default off for API clients.
+
+Read `vidya_context` in the first stream event or the JSON response.
+`selected_tokens` counts the selected chat before evidence or reasoning.
+`recalled` counts exchanges outside an equal-size recent suffix.
+`missed_pins` lists submitted pins that could not fit. Look for
+`vidya_verification` and `vidya_suggestions` after visible text in a
+stream or at the top level in JSON. Tool calls and cancelled replies skip
+these post-processing steps.
+
+### Deferred checks
+
+Run `python -m unittest test_conversation test_integrations test_live_session`
+in the project environment. In the browser, pin an older turn, resume the
+saved chat and check that the pin survives. Try a long conversation with
+and without prioritization. Confirm that dismissing a draft sends nothing,
+and that selecting one asks before replacing existing text.

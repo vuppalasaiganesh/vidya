@@ -182,6 +182,29 @@ class ServerChecks(unittest.TestCase):
         self.assertEqual([x["vidya_audit"] for x in events if "vidya_audit" in x], [report])
         self.assertNotIn("vidya_audit", self.post(path, self.chat()))
 
+    def test_context_verification_and_suggestions(self):
+        path = "/v1/chat/completions"
+        self.engine.script = ["<think>2+2=8</think>6 * 7 = 40"]
+        settings = dict(smart=True, trim=True, verify=True, predict=True, pins=[0])
+        body = self.chat(vidya=settings)
+        body["messages"][:0] = [dict(role="user", content="First"), dict(role="assistant", content="Hi")]
+        reply = self.post(path, body)
+        self.assertEqual(reply["vidya_context"]["kept"], 1)
+        self.assertEqual(reply["vidya_verification"]["checked"], 1)
+        self.assertEqual(reply["vidya_verification"]["flagged"], 1)
+        self.assertEqual(reply["vidya_suggestions"][0]["title"], "Resolve warnings")
+        raw = self.post(path, dict(body, stream=True), raw=True)
+        chunks = [json.loads(s[6:]) for s in raw.split("\n\n") if s.startswith("data: {")]
+        plain = self.post(path, self.chat())
+        for key in ("vidya_verification", "vidya_context", "vidya_suggestions"):
+            self.assertEqual([c[key] for c in chunks if key in c], [reply[key]])
+            self.assertNotIn(key, plain)
+        for invalid in (dict(predict=1), dict(verify="true"), dict(smart=True),
+                        dict(trim=True, smart=True, pins=[False])):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.post(path, self.chat(vidya=invalid))
+            self.assertEqual(error.exception.code, 400)
+
     def test_live_isolation(self):
         self.engine.script = ["<think>private draft</think>Visible reply."]
         with unittest.mock.patch("live_session.STOP_FILE") as stop:

@@ -6,7 +6,7 @@ const hint = 'Chats are saved in this browser. Open History to resume.';
 let historyRows = [], model, active = null;
 let capabilities = {speech:false, vision:false};
 
-function message(role, text) {
+function message(role, text, pinned=false) {
   $('intro').hidden = true;
   const row = document.createElement('article');
   row.className = role;
@@ -58,13 +58,37 @@ function message(role, text) {
   branch.textContent=role==='user'?'Edit in new chat':'Retry in new chat';
   branch.onclick=()=>branchFrom(row,role);
   row.append(branch);
+  if (role==='user') {
+    const pin=document.createElement('button');
+    const update=on=>{
+      pin.textContent=on?'Unpin exchange':'Pin exchange';
+      pin.setAttribute('aria-pressed',String(on));
+    };
+    update(pinned);
+    pin.onclick=async ()=>{
+      if (active || mediaBusy) return;
+      const entry=historyRows[[...$('thread').children].indexOf(row)];
+      if (!entry) return;
+      entry.pinned=!entry.pinned;
+      update(entry.pinned);
+      if (entry.pinned) {
+        $('trim').checked=$('smart').checked=true;
+        $('status').textContent='Smart context will prioritize this exchange when space allows.';
+      } else $('status').textContent='Exchange unpinned.';
+      if ($('persist').checked && currentChat) {
+        try { await saveChat(false); }
+        catch { $('status').textContent='Pin changed for this session only.'; }
+      }
+    };
+    row.append(pin);
+  }
   $('thread').append(row);
   main.scrollTop = main.scrollHeight;
   return content;
 }
 
 function busy(on) {
-  for (const key of ['trim','ground','styleChoice','exportChat','mode','talk','effort','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
+  for (const key of ['trim','smart','verify','predict','ground','styleChoice','exportChat','mode','talk','effort','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -83,25 +107,43 @@ async function cancel(job) {
 }
 
 async function stream(job, messages, reply) {
+  const smart=$('trim').checked && $('smart').checked;
+  const pins=[];
   const turns=messages.map(({role,content})=>({role,content}));
-  job.omitted=0;
+  job.omitted=job.missed=0;
   if ($('trim').checked) {
+    // Reserve request bytes for pins first, then reconstruct chronological indices.
     let bytes=new Blob([JSON.stringify(turns.at(-1))]).size;
-    let start=turns.length-1;
-    while (start>=2) {
-      bytes+=new Blob([JSON.stringify(turns.slice(start-2,start))]).size;
-      if (bytes>235000) break;
-      start-=2;
+    const chosen=new Set();
+    let pinned=0;
+    for (const priority of smart ? [true,false] : [false]) {
+      for (let i=turns.length-3;i>=0;i-=2) {
+        if (smart && !!messages[i].pinned!==priority) continue;
+        const size=new Blob([JSON.stringify(turns.slice(i,i+2))]).size;
+        if (bytes+size>235000 || (priority && pinned>=32)) {
+          if (!smart) break;
+          if (priority) job.missed++;
+          continue;
+        }
+        chosen.add(i);
+        if (priority) pinned++;
+        bytes+=size;
+      }
     }
-    job.omitted=start/2;
-    turns.splice(0,start);
+    const packed=[];
+    for (let i=0;i<turns.length-1;i+=2) {
+      if (!chosen.has(i)) { job.omitted++; continue; }
+      if (smart && messages[i].pinned) pins.push(packed.length/2);
+      packed.push(turns[i],turns[i+1]);
+    }
+    turns.splice(0,turns.length-1,...packed);
   }
   const style=$('styleChoice').value;
   if (style) turns.unshift({role:'system',content:'Preferred reply style is '+style+'. Follow the requested format.'});
   const response = await post('/v1/chat/completions', {
     model: model.id, messages:turns, temperature: Number($('temp').value), stream: true,
     max_tokens: Math.min(512, model.context),
-    vidya: {trim:$('trim').checked, ground:$('ground').checked, effort:$('effort').value, audit:$('audit').checked, corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
+    vidya: {smart, pins, verify:$('verify').checked, predict:$('predict').checked, trim:$('trim').checked, ground:$('ground').checked, effort:$('effort').value, audit:$('audit').checked, corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
   });
   if (!response.ok) throw Error((await response.json()).error.message);
   const reader = job.reader = response.body.getReader();
@@ -120,6 +162,8 @@ async function stream(job, messages, reply) {
       if (part.error) throw Error(part.error.message);
       if (!job.id) {
         job.id = part.id;
+        job.context=part.vidya_context;
+        job.missed+=job.context?.missed_pins.length||0;
         job.omitted+=part.vidya_omitted||0;
         if (job.stopped) void cancel(job);
       }
@@ -129,6 +173,11 @@ async function stream(job, messages, reply) {
         if (!job.stopped) $('status').textContent='Writing the answer…';
       }
       if (part.vidya_sources) { job.sources = part.vidya_sources; showSources(reply, job.sources); }
+      if (part.vidya_verification) {
+        job.verification=part.vidya_verification;
+        showVerification(reply.parentElement,job.verification);
+      }
+      if (part.vidya_suggestions) job.suggestions=part.vidya_suggestions;
       if (part.vidya_audit) {
         job.audit = part.vidya_audit;
         showAudit(reply.parentElement,job.audit);
@@ -157,6 +206,7 @@ form.onsubmit = async event => {
   if (/^\/(?:read|web|research)(?:\s|$)/.test(content)) {
     if (!confirm('This command sends the query or address to the public web. Continue?')) return;
   } else if ($('ground').checked && !confirm('Allow this question to be sent to Wikipedia?')) return;
+  clearSuggestions();
   const job = active = {stopped:false};
   const messages = [...historyRows, {role:'user', content}];
   const question = message('user',content);
@@ -167,10 +217,14 @@ form.onsubmit = async event => {
   try {
     await stream(job,messages,reply);
     if (!reply.textContent.trim()) throw Error(job.stopped ? 'Stopped.' : 'No text returned. Try another prompt.');
-    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit, effort:job.effort}];
+    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit, verification:job.verification, effort:job.effort}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
       job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
     if (job.omitted) $('status').textContent+=' '+job.omitted+' older exchanges left out of the model context.';
+    if (job.context?.recalled) $('status').textContent+=' Recalled '+job.context.recalled+' earlier exchanges.';
+    if (job.missed) $('status').textContent+=' '+job.missed+' pins did not fit.';
+    if (job.verification?.flagged) $('status').textContent+=' Review the independent checks.';
+    if (!job.stopped && job.suggestions?.length) showSuggestions(reply.parentElement,job.suggestions);
     if (job.effort) showEffort(reply,job.effort);
     if (job.audit?.flagged) $('status').textContent+=' Review the evidence warnings.';
     if ($('aloud').checked && !job.stopped) {
@@ -220,6 +274,7 @@ function branchFrom(row,role) {
       !confirm('Branch here? Unsaved later messages and your current draft will be left behind.')) return;
   stopReading();
   const text=historyRows[index].content;
+  clearSuggestions();
   historyRows=historyRows.slice(0,index);
   currentChat=null;
   chatTitle='';
@@ -252,6 +307,57 @@ function showEffort(content,info) {
   note.textContent=outcome+(info.passes?' · '+info.passes+(info.passes===1?' extra pass · ':' extra passes · ')+info.extra_tokens+' tokens':'');
   content.parentElement.append(note);
 }
+function clearSuggestions() {
+  $('thread').querySelector('.suggestions')?.remove();
+}
+$('predict').onchange=clearSuggestions;
+
+function showSuggestions(container,items) {
+  const panel=document.createElement('section');
+  panel.className='suggestions';
+  panel.setAttribute('aria-label','Suggested follow-up drafts');
+  for (const item of items) {
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=item.title;
+    button.title=item.draft;
+    button.onclick=()=>{
+      if (active || mediaBusy || !$('predict').checked) return;
+      if ($('input').value.trim() && !confirm('Replace your current draft?')) return;
+      chooseMode('chat');
+      $('input').value=item.draft;
+      $('status').textContent='Review or edit this suggestion before sending.';
+      clearSuggestions();
+    };
+    panel.append(button);
+  }
+  const dismiss=document.createElement('button');
+  dismiss.type='button';
+  dismiss.textContent='Dismiss';
+  dismiss.onclick=clearSuggestions;
+  panel.append(dismiss);
+  container.append(panel);
+}
+
+function showVerification(container,report) {
+  const panel=document.createElement('details'), title=document.createElement('summary');
+  panel.className='audit '+(report.flagged?'review':report.truncated?'incomplete':'');
+  title.textContent=report.checked ?
+    'Independent checks · '+report.checked+' checked · '+report.flagged+' flagged' :
+    'No supported claims to check independently';
+  const note=document.createElement('p');
+  note.textContent='Checks simple equations, weekdays and cited figures. Matching text cannot establish truth.'+
+    (report.truncated?' Partial check.':'')+
+    (report.checked>report.findings.length?' Showing 12 results, warnings first.':'');
+  panel.append(title,note);
+  for (const item of report.findings) {
+    const line=document.createElement('p');
+    line.textContent=item.kind+' · '+item.claim+' — '+(item.issue||'Matches this check');
+    panel.append(line);
+  }
+  container.append(panel);
+}
+
 function showAudit(container, report) {
   const panel=document.createElement('details'), title=document.createElement('summary');
   panel.className='audit '+report.state;
@@ -500,11 +606,11 @@ function storage(mode, operation) {
     };
   });
 }
-async function saveChat() {
+async function saveChat(activate=true) {
   const id = currentChat || crypto.randomUUID();
   const record = {id, title:chatTitle, model:model.id, rows:historyRows, updated:Date.now()};
   await storage('readwrite',store=>store.put(record));
-  currentChat = id;
+  if (activate) currentChat = id;
 }
 
 function displayArchive() {
@@ -540,7 +646,8 @@ function displayArchive() {
       chatTitle=entry.title||'';
       historyRows = entry.rows;
       for (const turn of historyRows) {
-        const content = message(turn.role,turn.content);
+        const content = message(turn.role,turn.content,turn.pinned);
+        if (turn.verification) showVerification(content.parentElement,turn.verification);
         if (turn.sources) showSources(content,turn.sources);
         if (turn.audit) showAudit(content.parentElement,turn.audit);
         if (turn.effort) showEffort(content,turn.effort);

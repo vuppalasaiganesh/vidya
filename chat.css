@@ -111,3 +111,6 @@ dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 
 #settings button,#styleChoice{padding:6px 9px;background:white;border:1px solid var(--line);border-radius:10px;font:13px system-ui;color:var(--ink)}
 #settings .options{row-gap:10px}
+.suggestions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.suggestions button,article button[aria-pressed=true]{background:#dfefe7;color:#174d3d;border:1px solid #99bdae}
+.suggestions button:last-child{background:transparent;border-color:transparent}
