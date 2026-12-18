@@ -125,6 +125,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def local(self):
+        if getattr(self.server, "scoped_keys", False):
+            from access import authorize
+            try:
+                status = authorize(self.headers.get("Authorization", ""), self.command, self.path)
+            except (OSError, sqlite3.Error):
+                status = 503
+            if status != 200:
+                self.error("Access denied or key store unavailable.", status)
+                return False
+            return True
         api_key = getattr(self.server, "api_key", None)
         if api_key:
             auth = self.headers.get("Authorization", "")
@@ -413,6 +423,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({})
             if self.path != "/v1/chat/completions":
                 return self.error("Unknown route", 404)
+            scoped = getattr(self.server, "scoped_keys", False)
+            if scoped and "vidya" in body:
+                return self.error("Scoped chat excludes personal extensions.", 403)
             local = options(body.pop("vidya", {}))
             ids, limit, temp, stream, extra = request_args(body, self.server.engine)
         except sqlite3.Error:
@@ -436,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
             explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
-            if question and (any(local.values()) or explicit):
+            if not scoped and question and (any(local.values()) or explicit):
                 ids, evidence = enrich(self.server.engine, self.server.library,
                                        body["messages"], local, event, self.server.online,
                                        **extra["template"])
@@ -554,13 +567,17 @@ if __name__ == "__main__":
     p.add_argument("--workspace", type=Path, help="Project folder coding and team agents may edit")
     p.add_argument("--computer", action="store_true", help="Enable computer control (every action asks)")
     p.add_argument("--allow-app", action="append", default=[], help="App computer control may use")
+    p.add_argument("--scoped-keys", action="store_true", help="Local API only, use access.py credentials")
     args = p.parse_args()
+    if args.scoped_keys and (args.api_key or args.host not in ("127.0.0.1", "localhost")):
+        p.error("Scoped keys require loopback and no global API key")
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
     if args.host not in ("127.0.0.1", "localhost") and not args.api_key:
         raise SystemExit("Binding to a non-loopback host requires --api-key or VIDYA_API_KEY.")
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        server.scoped_keys = args.scoped_keys
         server.api_key = args.api_key
         server.online = args.web
         server.artist = Artist(args.art_model, engine.device)

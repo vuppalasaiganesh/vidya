@@ -1,0 +1,7 @@
+[
+  {"id":"addition","prompt":"Reply only with the number. What is 17 plus 26?","exact":"43"},
+  {"id":"order","prompt":"Sort 9, 2, 4 from smallest to largest. Reply with comma-separated digits without spaces.","exact":"2,4,9"},
+  {"id":"extract","prompt":"Order A costs 10. Order B costs 21. Return only the cost of B.","exact":"21"},
+  {"id":"logic","prompt":"All foxes are animals. Mira is a fox. Is Mira an animal? Reply only yes or no in lowercase.","exact":"yes"},
+  {"id":"copy","prompt":"Repeat only the following code exactly. VX-409","exact":"VX-409"}
+]
