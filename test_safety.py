@@ -60,12 +60,23 @@ class GuardChecks(unittest.TestCase):
             (tool("type_text", "control", text=("string", "t")), {"text": "4111 1111 1111 1111"}),
             (tool("aws_apply", "cloud", policy=("string", "p")), {"policy": '{"Action": "*"}'}),
             (tool("pay_invoice", "send", amount=("string", "a")), {"amount": "10"}),
-            (tool("write_file", "write", path=("string", "p")), {"path": "safety.py"}),
         ]
         for t, args in cases:
             ok, reason = g.permit(t, args)
             self.assertFalse(ok, (t.name, args))
             self.assertIn("Refused", reason)
+
+    def test_guard_files_are_protected_by_location_not_name(self):
+        from coding import Workspace
+        here = Workspace(Path(__file__).resolve().parent)
+        for name in ("safety.py", "./evolve.py", "SAFETY.md"):
+            with self.assertRaises(ValueError):
+                here.writable(name)
+        other = Workspace(self.tmp.name)
+        (Path(self.tmp.name) / "safety.py").write_text("x = 1\n")
+        self.assertIn("Edited", other.edit_file("safety.py", "x = 1", "x = 2"))
+        g = self.guard(allow=("read", "write"), protected=("safety.py",))
+        self.assertFalse(g.permit(tool("write_file", "write", path=("string", "p")), {"path": "safety.py"})[0])
 
     def test_ordinary_code_is_not_mistaken_for_a_secret(self):
         self.assertIsNone(hard_limits("edit_file", "write", {"new": "password = os.environ['DB_PASSWORD']"}))

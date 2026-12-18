@@ -222,6 +222,29 @@ class RemoteBrowserChecks(unittest.TestCase):
         self.assertEqual(backend.raw_typed, ["123456"])
         self.assertEqual(backend.pressed, ["Enter"])
 
+    def test_takeover_rejects_cross_site_requests(self):
+        backend = FakeBackend({"https://app.example.com/": ("Login", [])}, png=b"png")
+        backend.goto("https://app.example.com/")
+        bridge = RemoteTakeoverBridge(backend)  # localhost, no token given: one is generated
+        bridge.start()
+        self.addCleanup(bridge.close)
+        self.assertIn("token=", bridge.url)
+        base = f"http://127.0.0.1:{bridge.port}"
+
+        def post(path, headers):
+            req = urllib.request.Request(base + path, data=b'{"text": "x"}', headers=headers, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            return ctx.exception.code
+
+        # A web page can send a simple no-cors POST, but cannot add headers or JSON content type.
+        self.assertEqual(post("/type", {"Content-Type": "text/plain"}), 403)
+        self.assertEqual(post(f"/type?token={bridge.token}", {"Content-Type": "text/plain"}), 403)
+        auth = {"Authorization": f"Bearer {bridge.token}"}
+        self.assertEqual(post("/type", {**auth, "Content-Type": "text/plain"}), 415)
+        self.assertEqual(post("/type", {**auth, "Content-Type": "application/json", "Host": "evil.example"}), 403)
+        self.assertEqual(backend.raw_typed, [])
+
     def test_docker_session_missing_binary(self):
         session = DockerBrowserSession(docker_bin="nonexistent_docker_binary_xyz")
         with self.assertRaises(RuntimeError):

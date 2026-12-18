@@ -29,6 +29,9 @@ import time
 from agents import RISKS, Policy
 
 NEVER_AUTO = ("send", "cloud", "self")
+GUARD_NAMES = ("safety.py", "evolve.py", "test_safety.py", "SAFETY.md")
+# Absolute paths, so a project of yours that happens to have a safety.py is not affected.
+GUARD_FILES = frozenset(Path(__file__).resolve().parent / name for name in GUARD_NAMES)
 STOP_FILE = Path(os.environ.get("VIDYA_STOP_FILE", "~/.vidya/STOP")).expanduser()
 DEFAULT_BUDGET = {"read": 400, "network": 120, "write": 80, "exec": 60, "control": 150,
                   "send": 5, "cloud": 10, "self": 3}
@@ -135,7 +138,7 @@ class Guard(Policy):
     """
     budget: dict = field(default_factory=lambda: dict(DEFAULT_BUDGET))
     seconds: float = 3600
-    protected: tuple = ("safety.py", "evolve.py", "test_safety.py", "SAFETY.md", ".git")
+    protected: tuple = ()  # extra relative paths to refuse, e.g. guard files inside an evolve worktree
     stop_file: Path = STOP_FILE
     charter: str = CHARTER
     counts: dict = field(default_factory=dict)
