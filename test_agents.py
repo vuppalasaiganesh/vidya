@@ -126,7 +126,7 @@ class LoopChecks(unittest.TestCase):
         tool = Tool("big", "", schema(n=("integer", "n")), lambda n: "x" * 3900)
         out = run(LocalBrain(engine), "s", "g", [tool], Policy())
         self.assertEqual(out["answer"], "fine")
-        self.assertIn("[removed to save space", engine.prompts[-1])
+        self.assertIn("[shortened to save space", engine.prompts[-1])
 
     def test_clip_and_remote_url(self):
         self.assertIn("omitted", clip("a" * 10000, 100))

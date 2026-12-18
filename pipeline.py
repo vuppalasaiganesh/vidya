@@ -158,19 +158,21 @@ def fitter(tokenizer, context):
 
 
 def shared_data(p, w, args, tokenizer=None, context=None):
-    """Chat, tool-use and safety dialogues used by both tracks."""
+    """Chat, tool-use, reasoning and safety dialogues used by both tracks."""
     p.stage("benchmarks", [PY, "benchmarks.py", "fetch"])  # skipped when grow already fetched them
     p.stage("chat_data", [PY, "recipes/open_data.py", "sft", "--out", w / "chat", "--examples", args.chat],
             [w / "chat/train.jsonl"])
     p.stage("tool_traces", [PY, "recipes/tool_traces.py", "--out", w / "traces", "--count", args.traces],
             [w / "traces/train.jsonl"])
+    p.stage("reasoning_data", [PY, "recipes/reasoning_data.py", "--out", w / "reasoning", "--count", args.reasoning],
+            [w / "reasoning/train.jsonl"])
     p.stage("safety_data", [PY, "recipes/safety_data.py", "--out", w / "safety", "--count", args.safety],
             [w / "safety/train.jsonl"])
 
     def mixed():
-        """Mix chat, tools and safety into one dataset without shared prompts."""
+        """Mix chat, tools, reasoning and safety into one dataset without shared prompts."""
         sources = {}
-        for name in ("chat", "traces", "safety"):
+        for name in ("chat", "traces", "reasoning", "safety"):
             for split in ("train", "valid"):
                 path = w / name / f"{split}.jsonl"
                 if path.exists():
@@ -265,6 +267,7 @@ def main():
         s.add_argument("--assume-gpu", type=float, metavar="GB", help="Plan for an NVIDIA GPU with this much memory")
         s.add_argument("--chat", type=int, default=80000, help="Chat dialogues")
         s.add_argument("--traces", type=int, default=8000, help="Tool-use traces")
+        s.add_argument("--reasoning", type=int, default=6000, help="Reasoning, math and research SFT dialogues")
         s.add_argument("--safety", type=int, default=3000, help="Safety dialogues")
     sub.choices["grow"].add_argument("--profile", choices=("small", "base"), default="base")
     sub.choices["grow"].add_argument("--tokens", type=float, default=6e9)

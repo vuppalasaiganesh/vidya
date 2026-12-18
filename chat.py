@@ -12,6 +12,7 @@ import time
 import uuid
 
 import torch
+from boost import ThinkFilter, split_thinking
 from dialogue import Holdback, check as check_schema, parse_calls, tool_specs
 from inference import Engine, prompt_ids
 from artwork import Artist
@@ -25,7 +26,7 @@ from local_tools import enrich, options
 CHAT_KEYS = {"model", "messages", "temperature", "max_tokens", "max_completion_tokens",
              "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
              "stop", "top_p", "n", "seed", "user", "response_format",
-             "frequency_penalty", "presence_penalty"}
+             "frequency_penalty", "presence_penalty", "repetition_penalty"}
 
 
 def tool_choice(value, specs):
@@ -68,6 +69,9 @@ def request_args(body, engine):
     for penalty in ("frequency_penalty", "presence_penalty"):
         if body.get(penalty, 0) != 0:
             raise ValueError(f"{penalty} is not supported; use 0.")
+    rep = body.get("repetition_penalty", 1.0)
+    if type(rep) not in (int, float) or not 1.0 <= rep <= 2.0:
+        raise ValueError("repetition_penalty must be in [1, 2].")
     if body.get("user") is not None and not isinstance(body["user"], str):
         raise ValueError("user must be a string.")
     if type(body.get("parallel_tool_calls", True)) is not bool:
@@ -109,7 +113,7 @@ def request_args(body, engine):
     if room < 1:
         raise ValueError("Conversation is full. Start a new chat or shorten the message.")
     extra = dict(specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
-                 stops=stops, top_p=float(top_p), seed=seed,
+                 stops=stops, top_p=float(top_p), seed=seed, repetition_penalty=float(rep),
                  usage=options.get("include_usage") is True,
                  parallel=body.get("parallel_tool_calls", True),
                  response_schema=response_schema)
@@ -401,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({"role": "assistant"})
             last = body["messages"][-1]
             question = last["content"].strip() if last["role"] == "user" else ""
-            explicit = question.partition(" ")[0] in ("/calc", "/time", "/search", "/web", "/read", "/research")
+            explicit = question.partition(" ")[0] in ("/calc", "/compute", "/time", "/search", "/web", "/read", "/research")
             if question and (any(local.values()) or explicit):
                 ids, evidence = enrich(self.server.engine, self.server.library,
                                        body["messages"], local, event, self.server.online,
@@ -417,23 +421,41 @@ class Handler(BaseHTTPRequestHandler):
                     meta["vidya_sources"] = evidence
             specs = extra["specs"]
             hold = Holdback(extra["stops"], tools=bool(specs))
+            think = ThinkFilter()
+            def emit_piece(piece):
+                if not stream or not piece:
+                    return
+                thought_d, ans_d = think.feed(piece)
+                if thought_d:
+                    chunk({"reasoning_content": thought_d})
+                if ans_d:
+                    chunk({"content": ans_d})
             first = hold.feed(extra["prefill"])
-            if stream and first:
-                chunk({"content": first})
+            emit_piece(first)
             count, finish = 0, "stop"
+            gen_kw = dict(repetition_penalty=extra["repetition_penalty"]) if extra["repetition_penalty"] != 1.0 else {}
             for count, (piece, done) in enumerate(self.server.engine.generate(
                     ids + extra["prefill_ids"], limit, temp, event,
-                    extra["top_p"], extra["seed"]), 1):
+                    extra["top_p"], extra["seed"], **gen_kw), 1):
                 out = hold.feed(piece)
-                if stream and out:
-                    chunk({"content": out})
+                emit_piece(out)
                 if hold.stopped:
                     break
                 finish = done or finish
             tail = hold.flush()
-            if stream and tail:
-                chunk({"content": tail})
-            content, calls, errors = parse_calls(hold.text, specs) if specs else (hold.text, [], [])
+            emit_piece(tail)
+            if stream:
+                thought_d, ans_d = think.flush()
+                if thought_d:
+                    chunk({"reasoning_content": thought_d})
+                if ans_d:
+                    chunk({"content": ans_d})
+            thought, clean_text = split_thinking(hold.text)
+            if specs:
+                content, calls, errors = parse_calls(hold.text, specs)
+                _, content = split_thinking(content)
+            else:
+                content, calls, errors = clean_text, [], []
             if not extra["parallel"]:
                 calls = calls[:1]
             if calls:
@@ -458,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                     except (ValueError, RecursionError) as exc:
                         meta["vidya_schema_error"] = str(exc)
                 message = dict(role="assistant", content=content if (content or not calls) else None)
+                if thought:
+                    message["reasoning_content"] = thought
                 if calls:
                     message["tool_calls"] = calls
                 self.reply(dict(meta, object="chat.completion",

@@ -180,6 +180,65 @@ def load_checkpoint(data, checkpoint, device="auto"):
     return Scorer(net.to(device), tok, corpus.cfg.context, torch.device(device))
 
 
+class ScorerBrain:
+    """Adapts a Scorer (or FakeScorer) to the brain.complete() interface used by boost.py."""
+    def __init__(self, scorer, maximum=384, temperature=0.2):
+        self.scorer, self.maximum, self.temperature = scorer, maximum, temperature
+        self.label = "scorer"
+
+    def complete(self, messages, tools, event):
+        from dialogue import turns
+        prompt = "".join(f"{r}\n{t}\n" for r, t in turns(messages, final="prompt")) + "assistant\n"
+        if hasattr(self.scorer, "generate_sampled") and self.temperature > 0:
+            text = self.scorer.generate_sampled(self.scorer.encode(prompt), self.maximum, self.temperature)
+        else:
+            text = self.scorer.generate(self.scorer.encode(prompt), self.maximum)
+        return text, [], []
+
+
+class BundleScorer:
+    """Wraps an exported Vidya bundle (inference.Engine) for benchmarks and boosted evaluation."""
+    def __init__(self, bundle, device="auto"):
+        from agents import LocalBrain
+        from inference import Engine
+        import threading
+        self.engine = Engine(bundle, device=device)
+        self.brain = LocalBrain(self.engine, maximum=512)
+        self._event = threading.Event()
+
+    def encode(self, text):
+        return self.engine.tok.encode(text).ids
+
+    def logprob(self, context_ids, continuation_ids):
+        import torch
+        ids = (context_ids + continuation_ids)[-self.engine.cfg.context:]
+        n = len(continuation_ids)
+        start = len(ids) - n
+        cache, total = {}, 0.0
+        for pos in range(0, start, 32):
+            logits = self.engine.forward(ids[pos:min(start, pos + 32)], cache, pos)
+        for i in range(n):
+            target = ids[start + i]
+            total += torch.log_softmax(logits.float(), -1)[target].item()
+            if i + 1 < n:
+                logits = self.engine.forward([target], cache, start + i)
+        return total
+
+    def generate(self, ids, maximum, stops=()):
+        text = ""
+        for piece, _ in self.engine.generate(ids[-self.engine.cfg.context:], maximum, 0.0, self._event):
+            text += piece
+            if stops and any(s in text for s in stops):
+                break
+        for stop in stops:
+            text = text.split(stop)[0]
+        return text
+
+
+def _brain_for_scorer(scorer):
+    return getattr(scorer, "brain", None) or ScorerBrain(scorer)
+
+
 # Tasks -----------------------------------------------------------------------
 def multiple_choice(scorer, items):
     right = right_norm = total = 0
@@ -193,8 +252,16 @@ def multiple_choice(scorer, items):
     return dict(accuracy=right / total, accuracy_norm=right_norm / total, examples=total) if total else {}
 
 
-def gsm8k(scorer, rows, shots, maximum=256):
+def gsm8k(scorer, rows, shots, maximum=256, boosted=False):
     right = 0
+    if boosted:
+        from boost import normalize, solve_math
+        brain = _brain_for_scorer(scorer)
+        for row in rows:
+            gold = normalize(final_number(row["answer"].split("####")[-1]))
+            got = solve_math(brain, row["question"])["answer"]
+            right += got == gold
+        return dict(accuracy=right / len(rows), examples=len(rows), boosted=True) if rows else {}
     for row in rows:
         text = scorer.generate(scorer.encode(gsm8k_prompt(row["question"], shots)), maximum, ("\nQuestion:",))
         right += final_number(text) == final_number(row["answer"].split("####")[-1])
@@ -203,23 +270,27 @@ def gsm8k(scorer, rows, shots, maximum=256):
 
 def run_python(program, timeout=10):
     """Run model-written code in a separate, isolated interpreter with a time limit."""
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "check.py"
-        path.write_text(program, encoding="utf-8")
-        env = {"PATH": os.environ.get("PATH", ""), "PYTHONHASHSEED": "0"}
-        try:
-            done = subprocess.run([sys.executable, "-I", str(path)], cwd=tmp, env=env, capture_output=True,
-                                  timeout=timeout, stdin=subprocess.DEVNULL)
-            return done.returncode == 0
-        except subprocess.TimeoutExpired:
-            return False
+    from boost import run_isolated
+    return run_isolated(program, timeout=timeout)[0] == 0
 
 
-def code_task(name, scorer, rows, maximum=384):
+def code_task(name, scorer, rows, maximum=384, boosted=False):
     passed = 0
     stops = ("\ndef ", "\nclass ", "\nif __name__", "\nprint(", "\n#", "\nassert")
+    brain = _brain_for_scorer(scorer) if boosted else None
     for row in rows:
-        if name == "humaneval":
+        if boosted:
+            from boost import solve_code
+            if name == "humaneval":
+                task = f"Complete this Python function cleanly:\n```python\n{row['prompt']}\n```"
+                code = solve_code(brain, task, tests=None, samples=2, repairs=2)["code"]
+                body = code if f"def {row['entry_point']}" in code else (row["prompt"] + code)
+                program = body + "\n\n" + row["test"] + f"\n\ncheck({row['entry_point']})\n"
+            else:
+                task = f"{row['text']}\nExample: {row['test_list'][0]}"
+                code = solve_code(brain, task, tests=None, samples=2, repairs=2)["code"]
+                program = code + "\n\n" + "\n".join(row["test_list"]) + "\n"
+        elif name == "humaneval":
             prompt = row["prompt"]
             completion = scorer.generate(scorer.encode(prompt), maximum, stops)
             program = prompt + completion + "\n\n" + row["test"] + f"\n\ncheck({row['entry_point']})\n"
@@ -228,23 +299,26 @@ def code_task(name, scorer, rows, maximum=384):
             completion = scorer.generate(scorer.encode(prompt), maximum, stops[1:])
             program = completion + "\n\n" + "\n".join(row["test_list"]) + "\n"
         passed += run_python(program)
-    return dict(pass_at_1=passed / len(rows), examples=len(rows)) if rows else {}
+    out = dict(pass_at_1=passed / len(rows), examples=len(rows)) if rows else {}
+    if boosted and out:
+        out["boosted"] = True
+    return out
 
 
-def evaluate(scorer, tasks, limit=None, cache=CACHE, allow_code=False):
+def evaluate(scorer, tasks, limit=None, cache=CACHE, allow_code=False, boosted=False):
     results = {}
     for name in tasks:
         tick = time.time()
         if name in CHOICE_TASKS:
             results[name] = multiple_choice(scorer, choice_items(name, load(name, cache, limit)))
         elif name == "gsm8k":
-            results[name] = gsm8k(scorer, load(name, cache, limit), load("gsm8k_shots", cache, 4))
+            results[name] = gsm8k(scorer, load(name, cache, limit), load("gsm8k_shots", cache, 4), boosted=boosted)
         elif name in CODE_TASKS:
             if not allow_code:
                 results[name] = dict(skipped="needs --allow-code-execution")
                 print(name, json.dumps(results[name]), flush=True)
                 continue
-            results[name] = code_task(name, scorer, load(name, cache, limit))
+            results[name] = code_task(name, scorer, load(name, cache, limit), boosted=boosted)
         else:
             raise ValueError(f"Unknown task {name}")
         results[name]["seconds"] = round(time.time() - tick, 1)
@@ -258,12 +332,15 @@ def main():
     f = sub.add_parser("fetch", help="Download benchmark files (" + LICENSES + ")")
     f.add_argument("--cache", type=Path, default=CACHE)
     r = sub.add_parser("run")
-    r.add_argument("--data", type=Path, required=True, help="Prepared data folder (tokenizer, manifest)")
-    r.add_argument("--checkpoint", type=Path, required=True)
+    r.add_argument("--data", type=Path, help="Prepared data folder (tokenizer, manifest)")
+    r.add_argument("--checkpoint", type=Path)
+    r.add_argument("--bundle", type=Path, help="Exported Vidya bundle folder (alternative to --data/--checkpoint)")
     r.add_argument("--tasks", default="hellaswag,arc_easy,arc_challenge,mmlu,gsm8k")
     r.add_argument("--limit", type=int, help="Examples per task, for quick checks")
     r.add_argument("--cache", type=Path, default=CACHE)
     r.add_argument("--device", default="auto")
+    r.add_argument("--boost", action="store_true",
+                   help="Use boost.py inference helpers (solve_math / solve_code) for gsm8k and code tasks")
     r.add_argument("--allow-code-execution", action="store_true",
                    help="Run model-written Python for humaneval and mbpp")
     r.add_argument("--out", type=Path, help="Append results here as JSON lines")
@@ -272,10 +349,17 @@ def main():
         fetch(list(SOURCES), args.cache)
         return
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
-    scorer = load_checkpoint(args.data, args.checkpoint, args.device)
-    results = evaluate(scorer, tasks, args.limit, args.cache, args.allow_code_execution)
-    step = json.loads((args.checkpoint / "state.json").read_text()).get("step")
-    record = dict(checkpoint=str(args.checkpoint), step=step, limit=args.limit, results=results,
+    if args.bundle:
+        scorer = BundleScorer(args.bundle, args.device)
+        source_id, step = str(args.bundle), None
+    else:
+        if not args.data or not args.checkpoint:
+            p.error("Provide --bundle, or both --data and --checkpoint.")
+        scorer = load_checkpoint(args.data, args.checkpoint, args.device)
+        source_id = str(args.checkpoint)
+        step = json.loads((args.checkpoint / "state.json").read_text()).get("step")
+    results = evaluate(scorer, tasks, args.limit, args.cache, args.allow_code_execution, boosted=args.boost)
+    record = dict(checkpoint=source_id, step=step, limit=args.limit, boosted=args.boost, results=results,
                   time=time.strftime("%Y-%m-%dT%H:%M:%S"))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

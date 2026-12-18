@@ -117,6 +117,14 @@ def build(args, cleanups=None):
         vgen = LocalVideoGen(args.video_model) if getattr(args, "video_model", None) else None
         tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model),
                         video_gen=vgen, speech_voice=getattr(args, "voice", None)).tools()
+    if getattr(args, "math", False):
+        from boost import compute_tool
+        tools.append(compute_tool())
+    max_tools = min(64, max(1, int(getattr(args, "max_tools", 32))))
+    if (args.web or args.code or args.sandbox or args.aws) and not any(t.name == "compute" for t in tools):
+        if len(tools) < max_tools:
+            from boost import compute_tool
+            tools.append(compute_tool())
     names = [t.name for t in tools]
     if len(names) != len(set(names)):
         seen, unique = set(), []
@@ -127,7 +135,6 @@ def build(args, cleanups=None):
         tools = unique
     if not tools:
         raise SystemExit("Switch on at least one capability, e.g. --web.")
-    max_tools = min(64, max(1, int(getattr(args, "max_tools", 32))))
     if len(tools) > max_tools:
         raise SystemExit(f"{len(tools)} tools are switched on; the limit is {max_tools}. Use fewer switches, "
                          "raise --max-tools, or list only some MCP tools with \"tools\" in the MCP file.")
@@ -138,7 +145,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bundle", help="Export folder, or http://host:port of a running chat.py")
     p.add_argument("task")
-    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "github", "sandbox", "computer", "senses", "headless", "allow_private"):
+    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "github", "sandbox", "computer", "senses", "math", "plan", "headless", "allow_private"):
         p.add_argument("--" + flag.replace("_", "-"), action="store_true")
     p.add_argument("--remote-browser", help="Remote Chromium CDP or Playwright WebSocket URL")
     p.add_argument("--remote-browser-mode", choices=["auto", "cdp", "ws"], default="auto")
@@ -176,7 +183,8 @@ def main():
         auto = tuple(a for a in args.auto.split(",") if a) + (("network",) if args.web else ())
         policy = Guard(allow=("read", *auto), ask=terminal_ask, log=args.log.expanduser(), seconds=args.minutes * 60)
         from research import brain_for
-        out = run(brain_for(args.bundle), SYSTEM, args.task, tools, policy, steps=args.steps, emit=printer)
+        out = run(brain_for(args.bundle), SYSTEM, args.task, tools, policy, steps=args.steps, emit=printer,
+                  plan=getattr(args, "plan", False))
         print(f"\n{out['stopped']} after {out['steps']} steps.\n{out['answer']}")
         if policy.flagged:
             print(f"\nNote: {len(policy.flagged)} possible prompt injection(s) were flagged; see {args.log}.")

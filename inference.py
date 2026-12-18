@@ -183,7 +183,12 @@ class Engine:
         return F.normalize(total, dim=0).cpu().numpy().astype("<f4")
 
     @staticmethod
-    def pick(logits, temperature, top_p=1.0, generator=None):
+    def pick(logits, temperature, top_p=1.0, generator=None, seen=(), repetition_penalty=1.0):
+        if repetition_penalty > 1.0 and seen:
+            logits = logits.float().clone()
+            idx = torch.tensor(list(set(seen[-256:])), dtype=torch.long, device=logits.device)
+            logits[idx] = torch.where(logits[idx] > 0, logits[idx] / repetition_penalty,
+                                      logits[idx] * repetition_penalty)
         if not temperature:
             return logits.argmax().item()
         probs = (logits.float()/temperature).softmax(0).cpu()
@@ -194,7 +199,7 @@ class Engine:
             probs = torch.zeros_like(probs).scatter(0, order[keep], ranked[keep])
         return torch.multinomial(probs, 1, generator=generator).item()
 
-    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None):
+    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0):
         cache, output, emitted = {}, [], ""
         generator = None if seed is None else torch.Generator().manual_seed(seed)
         for start in range(0, len(ids), 32):
@@ -204,7 +209,8 @@ class Engine:
         for i in range(maximum):
             if cancelled.is_set():
                 return
-            token = self.pick(logits, temperature, top_p, generator)
+            token = self.pick(logits, temperature, top_p, generator, seen=output,
+                              repetition_penalty=repetition_penalty)
             stop = token == self.eos
             if not stop:
                 output.append(token)

@@ -14,6 +14,7 @@ import argparse
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Callable
@@ -21,6 +22,11 @@ import urllib.error
 import urllib.request
 
 from dialogue import parse_calls, tool_specs
+
+
+def split_thinking(text):
+    from boost import split_thinking as split
+    return split(text)
 
 # read: look only. network: fetch public pages. write: change files. exec: run programs.
 # control: operate apps or a browser. send: messages for other people. cloud: create or
@@ -105,7 +111,7 @@ class RemoteBrain:
             raise RuntimeError(f"{self.label} returned HTTP {exc.code}") from exc
         except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
             raise RuntimeError(f"{self.label} is unreachable or replied badly: {exc}") from exc
-        return (message.get("content") or "").strip(), message.get("tool_calls") or [], \
+        return (split_thinking(message.get("content") or "")[1]).strip(), message.get("tool_calls") or [], \
             message.get("vidya_tool_errors") or []
 
 
@@ -168,7 +174,12 @@ def clip(text, size=RESULT_CHARS):
 
 
 def compact(messages):
-    """Drop the oldest tool result still present. False when nothing is left to drop."""
+    """Shorten the oldest full tool result to its first lines. False when nothing is left to shorten."""
+    for msg in messages:
+        if msg["role"] == "tool" and not msg["content"].startswith(("[removed", "[shortened")):
+            head = msg["content"][:240].rsplit("\n", 1)[0] if len(msg["content"]) > 240 else msg["content"]
+            msg["content"] = ("[shortened to save space; call the tool again for the full result]\n" + head)[:400]
+            return True
     for msg in messages:
         if msg["role"] == "tool" and not msg["content"].startswith("[removed"):
             msg["content"] = "[removed to save space; call the tool again if needed]"
@@ -176,30 +187,90 @@ def compact(messages):
     return False
 
 
-def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, history=()):
+FAILED = re.compile(r"(Error|Not run|Timed out|exit code [1-9])")
+RECOVER = ("\n[hint] That did not work. Read the message above, then fix the arguments, look again "
+           "(read or observe) or try a different tool. Do not repeat the same call.")
+REPEAT = "\n[hint] You already made this exact call and its result is above. Use it, or do something different."
+
+
+def nudge(step, steps, goal, every=8):
+    """Short reminders that keep a small model on track during long tasks."""
+    if step == steps - 1:
+        return "\n[note] One step left: answer now with what you have, and say what is unfinished."
+    if every and step % every == 0:
+        return (f"\n[note] Step {step} of {steps}. Goal: {goal[:300]}\n"
+                "If you already have what you need, stop calling tools and answer.")
+    return ""
+
+
+def wrap_up(brain, messages, event, reason):
+    """Ask for a final report without tools when a run stops before answering."""
+    notes = messages + [dict(role="assistant", content=f"({reason})"),
+                        dict(role="user", content="Stop here. Without calling tools, report briefly: what you "
+                             "did, what you found, and what is left to do.")]
+    while True:
+        try:
+            content, _, _ = brain.complete(notes, [], event)
+            return content
+        except ContextFull:
+            if not compact(notes):
+                return ""
+        except Exception:
+            return ""
+
+
+def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, history=(), plan=False,
+        summarize=True):
     """Drive one agent until it answers, runs out of steps, repeats itself or is cancelled.
 
-    Returns dict(answer, steps, stopped, messages). emit(dict) receives progress events.
+    plan=True asks for a short numbered plan first and keeps it in the system turn.
+    summarize=True asks for a short report when the run stops at the step limit or repeats.
+    Returns dict(answer, steps, stopped, messages, plan). emit(dict) receives progress events.
     """
     event = event or threading.Event()
     emit = emit or (lambda item: None)
     by_name = {t.name: t for t in tools}
+    guarded = hasattr(policy, "note_untrusted")
+    if guarded:
+        from safety import redact
+    else:
+        redact = str
     if getattr(policy, "charter", None):
         system = policy.charter + "\n\n" + system
+    steps_planned = []
+    if plan and tools and not event.is_set():
+        try:
+            from boost import make_plan
+            steps_planned = make_plan(brain, goal, tools, event)
+        except (ContextFull, RuntimeError):
+            steps_planned = []
+        if steps_planned:
+            emit(dict(type="plan", text="\n".join(f"{i}. {s}" for i, s in enumerate(steps_planned, 1))))
+            system += ("\n\nYour plan (follow it, and change it if what you find shows a better way):\n"
+                       + "\n".join(f"{i}. {s}" for i, s in enumerate(steps_planned, 1)))
     messages = [dict(role="system", content=system), *history, dict(role="user", content=goal)]
     seen = {}
+
+    def finish(answer, step, stopped):
+        if summarize and not answer and stopped in ("step_limit", "repeating") and not event.is_set():
+            answer = wrap_up(brain, messages, event, "stopped: " + stopped.replace("_", " "))
+            if answer:
+                emit(dict(type="answer", step=step, text=redact(answer)))
+        return dict(answer=redact(answer) if answer else answer, steps=step, stopped=stopped,
+                    messages=messages, plan=steps_planned)
+
     for step in range(1, steps + 1):
         if event.is_set():
-            return dict(answer="", steps=step - 1, stopped="cancelled", messages=messages)
+            return finish("", step - 1, "cancelled")
         while True:
             try:
                 content, calls, errors = brain.complete(messages, tools, event)
                 break
             except ContextFull:
                 if not compact(messages):
-                    return dict(answer="", steps=step - 1, stopped="context_full", messages=messages)
+                    return finish("", step - 1, "context_full")
         if event.is_set():
-            return dict(answer="", steps=step - 1, stopped="cancelled", messages=messages)
+            return finish("", step - 1, "cancelled")
         if not calls:
             if errors and step < steps:
                 emit(dict(type="error", step=step, text="; ".join(errors)[:500]))
@@ -207,13 +278,13 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
                              dict(role="user", content="Your tool call was invalid: "
                                   + "; ".join(errors)[:500] + ". Fix it or answer.")]
                 continue
-            emit(dict(type="answer", step=step, text=content))
-            return dict(answer=content, steps=step, stopped="answered", messages=messages)
+            emit(dict(type="answer", step=step, text=redact(content)))
+            return finish(content, step, "answered")
         if content:
-            emit(dict(type="thought", step=step, text=content))
+            emit(dict(type="thought", step=step, text=redact(content)))
         messages.append(dict(role="assistant", content=content, tool_calls=calls))
         repeated = False
-        for call in calls:
+        for index, call in enumerate(calls):
             name = call["function"]["name"]
             raw = call["function"].get("arguments") or "{}"
             try:
@@ -241,18 +312,28 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
                         result = f"Error: {type(exc).__name__}: {exc}"
                     if tool.untrusted:
                         from safety import quarantine
-                        if hasattr(policy, "note_untrusted"):
+                        if guarded:
                             policy.note_untrusted(name, result)
                         result = quarantine(clip(result), name)
-            if hasattr(policy, "note_untrusted"):
-                from safety import redact
+            if guarded:
                 result = redact(result)
             result = clip(result, RESULT_CHARS + 400)
+            failed = FAILED.match(str(result))
+            if str(result).startswith("Not run: Denied"):
+                result += "\n[note] This action was NOT run. Do not claim it succeeded; tell the user clearly that it was not run."
+            elif failed:
+                result += RECOVER
+                if str(result).startswith("Not run:"):
+                    result += "\n[note] This action was NOT run. Do not claim it succeeded; tell the user clearly that it was not run."
+            elif seen[key] == 2:
+                result += REPEAT
+            if index == len(calls) - 1:
+                result += nudge(step, steps, goal)
             emit(dict(type="result", step=step, tool=name, text=result[:1000]))
             messages.append(dict(role="tool", tool_call_id=call["id"], content=result))
         if repeated:
-            return dict(answer="", steps=step, stopped="repeating", messages=messages)
-    return dict(answer="", steps=steps, stopped="step_limit", messages=messages)
+            return finish("", step, "repeating")
+    return finish("", steps, "step_limit")
 
 
 def terminal_ask(name, args, risk):
@@ -279,7 +360,8 @@ def main():
     p.add_argument("bundle", help="INT8/INT4 export folder, or http://host:port of a running chat.py")
     p.add_argument("task")
     p.add_argument("--workspace", type=Path, help="Project folder the coding tools may touch")
-    p.add_argument("--test", help="Command that checks the work, e.g. 'python -m pytest -q'")
+    p.add_argument("--test", help="Command that checks the work, e.g. 'python -m pytest -q' or 'auto'")
+    p.add_argument("--plan", action="store_true", help="Draft a short step-by-step plan before acting")
     p.add_argument("--auto", action="append", default=[], choices=["write", "exec", "control"],
                    help="Also run these risk levels without asking (repeatable)")
     p.add_argument("--allow-app", action="append", default=[], help="App computer control may use")
@@ -301,13 +383,17 @@ def main():
         p.error("--workspace is required for code and team")
     if args.mode == "code":
         from coding import CodingAgent, Workspace
-        out = CodingAgent(brain, Workspace(args.workspace), policy).solve(
-            args.task, test=args.test, steps=args.steps, emit=printer)
+        ws = Workspace(args.workspace)
+        test_cmd = ws.detect_test_command() if args.test == "auto" else args.test
+        out = CodingAgent(brain, ws, policy).solve(
+            args.task, test=test_cmd, steps=args.steps, emit=printer, plan=args.plan)
         print("\n" + (out["diff"] or "(no file changes)"))
     elif args.mode == "team":
         from coding import Workspace
         from team import Team
-        out = Team(brain, Workspace(args.workspace), policy).solve(args.task, test=args.test, emit=printer)
+        ws = Workspace(args.workspace)
+        test_cmd = ws.detect_test_command() if args.test == "auto" else args.test
+        out = Team(brain, ws, policy).solve(args.task, test=test_cmd, emit=printer)
         print("\n" + (out["diff"] or "(no file changes)"))
     else:
         from computer import Computer, backend

@@ -14,6 +14,7 @@ import re
 import uuid
 
 OPEN, CLOSE = "<tool_call>", "</tool_call>"
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 CALL = re.compile(re.escape(OPEN) + r"(.*?)" + re.escape(CLOSE), re.S)
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool,
@@ -80,6 +81,20 @@ def call_text(calls):
     return "\n".join(rows)
 
 
+def with_reasoning(text, reasoning):
+    """Prefix an assistant turn with its step-by-step reasoning in a <think> block.
+
+    Training rows may carry `reasoning` next to `content`; the model then learns
+    to think before answering, and inference strips the block (boost.split_thinking).
+    """
+    if reasoning is None:
+        return text
+    if not isinstance(reasoning, str) or "<eos>" in reasoning or THINK_CLOSE in reasoning:
+        raise ValueError("reasoning must be plain text.")
+    reasoning = reasoning.strip()
+    return f"{THINK_OPEN}\n{reasoning}\n{THINK_CLOSE}\n\n{text}" if reasoning else text
+
+
 def turns(messages, tools=None, choice="auto", final="assistant"):
     """Validate a conversation and return (role, text) segments.
 
@@ -124,6 +139,8 @@ def turns(messages, tools=None, choice="auto", final="assistant"):
             if not text:
                 raise ValueError("Each message needs plain text without EOS markers.")
             expected = {"system": {"user"}, "user": {"assistant"}, "assistant": {"user"}}[role]
+        if role == "assistant":
+            text = with_reasoning(text, msg.get("reasoning"))
         out.append([role, text])
     if specs:
         extra = tool_system(specs, choice)
@@ -186,6 +203,11 @@ def parse_calls(text, specs):
     """
     by_name = {s["name"]: s for s in specs}
     calls, errors = [], []
+    if THINK_CLOSE in text:  # tool calls written while thinking are drafts, not calls
+        text = text.split(THINK_CLOSE, 1)[1]
+    elif text.lstrip().startswith(THINK_OPEN):
+        # Still thinking at the length limit: no answer and no calls yet.
+        return "", [], ["the reply ended while still thinking; think more briefly, then act or answer"]
     for raw in CALL.findall(text):
         try:
             obj = json.loads(raw)

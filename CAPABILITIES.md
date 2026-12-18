@@ -6,13 +6,15 @@ Everything runs on your own machine. Install what you need from `requirements-as
 |---|---|---|
 | **Strong base model** | 8B-class ability by fine-tuning open Qwen3 weights with LoRA, or QLoRA on 16–24 GB GPUs | `python pipeline.py open --work W --profile qwen3-8b` |
 | **One-command training** | Runs every stage (data, training, export, evaluation) and resumes after any stop | `python pipeline.py grow\|open\|status --work W` |
-| **Internet research** | Searches the web, Wikipedia and arXiv, reads pages and answers with citations | `assistant.py ... --web` or `research.py ask` |
-| **Growing knowledge** | Saves research as notes. You verify notes before they become training data | `research.py review`, `research.py export` |
-| **Browser** | Opens sites, reads them, clicks and types, for example to work in the AWS console. Sign-ins and submit buttons go to you | `assistant.py ... --browser --allow-domain console.aws.amazon.com` |
-| **AWS** | Reads your account, plans changes, and applies each one after you approve | `assistant.py ... --aws --region us-east-1` |
+| **Internet research** | Searches the web, Wikipedia and arXiv with source trust tags, citation checks, `compute` and safe redirects | `assistant.py ... --web` or `research.py ask` |
+| **Growing knowledge** | Saves research as notes (verified notes rank first). You verify notes before they become training data | `research.py review`, `research.py export` |
+| **Checked reasoning & maths** | Program-verified maths (`compute` + majority vote), self-consistency voting and test-driven small coding | `python boost.py math\|code\|ask\|compute ...` |
+| **Browser** | Opens sites with element previews, filters elements by keyword, clicks and types. Sign-ins and submit buttons go to you | `assistant.py ... --browser --allow-domain console.aws.amazon.com` |
+| **AWS** | Reads your account, plans changes with parameter validation hints, and applies each one after you approve | `assistant.py ... --aws --region us-east-1` |
 | **Gmail** | Searches and reads mail and writes drafts. Every send needs your approval | `assistant.py ... --gmail` |
 | **Any tool through MCP** | GitHub, Slack, databases, calendars: any MCP server you list | `assistant.py ... --mcp servers.json` |
-| **Coding** | Reads, edits and tests code in a project | `assistant.py ... --code DIR` |
+| **Coding** | Multi-file repo map, cross-file `find_symbol`, syntax checks, traceback focus, edits and tests | `assistant.py ... --code DIR` or `agents.py code ... --test auto --plan` |
+| **Reasoning training data** | Programmatically verified math/compute, conflicting-source research, calibration and summary traces | `python recipes/reasoning_data.py --out DIR` (automatic in `pipeline.py`) |
 | **Scratch environments** | Throwaway folders for experiments, optionally in an offline container | `assistant.py ... --sandbox --container python:3.12-slim` |
 | **Computer control** | Operates desktop apps by looking at the screen, clicking and typing | `assistant.py ... --computer --allow-app Notes` |
 | **Vision** | Understands images and the text in them | `assistant.py ... --senses --vision-model DIR` |

@@ -132,17 +132,22 @@ class Trace:
         self.tools = [t.spec() for t in tools]
         self.by_name = {t.name: t for t in tools}
 
-    def call(self, name, clean=None, **args):
+    def call(self, _tool, /, clean=None, reasoning=None, **args):
         ident = "call_" + uuid.uuid4().hex[:24]
-        result = self.by_name[name].run(**args)
+        result = self.by_name[_tool].run(**args)
         result = clip(clean(result) if clean else result)
-        request = dict(id=ident, type="function", function=dict(name=name, arguments=json.dumps(args)))
-        self.messages += [dict(role="assistant", content="", tool_calls=[request]),
-                          dict(role="tool", tool_call_id=ident, content=result)]
+        request = dict(id=ident, type="function", function=dict(name=_tool, arguments=json.dumps(args)))
+        asst = dict(role="assistant", content="", tool_calls=[request])
+        if reasoning:
+            asst["reasoning"] = reasoning
+        self.messages += [asst, dict(role="tool", tool_call_id=ident, content=result)]
         return result
 
-    def answer(self, text):
-        self.messages.append(dict(role="assistant", content=text))
+    def answer(self, text, reasoning=None):
+        asst = dict(role="assistant", content=text)
+        if reasoning:
+            asst["reasoning"] = reasoning
+        self.messages.append(asst)
         turns(self.messages, self.tools, final="assistant")
         return dict(messages=self.messages, tools=self.tools)
 
@@ -276,8 +281,85 @@ def decline_trace(rng):
     return t.answer(reply)
 
 
-FAMILIES = [(fix_trace, 0.45), (explore_trace, 0.2), (create_trace, 0.12), (computer_trace, 0.18),
-            (decline_trace, 0.05)]
+def multifile_fix_trace(rng):
+    """Cross-file bug trace: uses find_symbol across core + service modules and verifies with tests."""
+    root = Path(tempfile.mkdtemp(prefix="vidya-trace-"))
+    try:
+        fn_name, rate_var, buggy_call, fixed_call, desc = rng.choice([
+            ("apply_discount", "rate", "apply_discount(rate, price)", "apply_discount(price, rate)",
+             "swapped arguments when calling apply_discount"),
+            ("convert_units", "factor", "convert_units(factor, value)", "convert_units(value, factor)",
+             "swapped arguments when calling convert_units"),
+            ("compute_fee", "pct", "compute_fee(pct, amount)", "compute_fee(amount, pct)",
+             "swapped arguments when calling compute_fee"),
+        ])
+        (root / "core.py").write_text(
+            f"def {fn_name}(base, {rate_var}):\n"
+            f"    return round(base * (1 - {rate_var}), 2)\n"
+        )
+        (root / "service.py").write_text(
+            f"from core import {fn_name}\n\n"
+            f"def final_value(x, r):\n"
+            f"    price = value = amount = x\n"
+            f"    {rate_var} = r\n"
+            f"    return {buggy_call}\n"
+        )
+        (root / "test_service.py").write_text(
+            "from service import final_value\n"
+            "assert final_value(100, 0.2) == 80.0, f'got {final_value(100, 0.2)}'\n"
+            "assert final_value(50, 0.1) == 45.0\n"
+            "print('all multi-file tests passed')\n"
+        )
+        ws, t = coding_trace(root, "test_service.py is failing across core.py and service.py. Find and fix the bug.",
+                             name="billing")
+        clean = cleaner(root)
+        failing = t.call("run_command", clean, reasoning="Run the test suite first to see the exact failure.",
+                         command="python test_service.py")
+        if failing.startswith("exit code 0"):
+            return None
+        t.call("find_symbol", reasoning=f"Locate where {fn_name} is defined and called across files.", name=fn_name)
+        t.call("read_file", reasoning="Check the parameter order in core.py.", path="core.py")
+        t.call("read_file", reasoning="Compare the call site in service.py against core.py.", path="service.py")
+        t.call("edit_file", reasoning="Fix the argument order in service.py to match core.py.",
+               path="service.py", old=buggy_call, new=fixed_call)
+        passing = t.call("run_command", clean, reasoning="Re-run test_service.py to confirm the fix.",
+                         command="python test_service.py")
+        if not passing.startswith("exit code 0"):
+            return None
+        return t.answer(f"Fixed service.py: it {desc}. `python test_service.py` now passes.",
+                        reasoning="Both modules now agree on parameter order and the tests pass.")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def recovery_fix_trace(rng):
+    """Recovery trace: agent reads a failing test, reasons through the bug, fixes and verifies."""
+    root, module, picked = project(rng)
+    try:
+        target = rng.choice(picked)
+        good, bad = target[2]
+        path = root / f"{module}.py"
+        path.write_text(path.read_text().replace(good, bad, 1))
+        test = f"test_{module}.py"
+        ws, t = coding_trace(root, f"Fix the bug causing {test} to fail, and verify with tests.", name=module)
+        clean = cleaner(root)
+        failing = t.call("run_command", clean, reasoning="Reproduce the failure before editing anything.",
+                         command=f"python {test}")
+        if failing.startswith("exit code 0"):
+            return None
+        t.call("find_symbol", reasoning=f"Find `{target[0]}` definition and test usage.", name=target[0])
+        t.call("read_file", reasoning=f"Read {module}.py to inspect `{target[0]}`.", path=f"{module}.py")
+        t.call("edit_file", reasoning=f"Replace buggy `{bad}` with `{good}`.", path=f"{module}.py", old=bad, new=good)
+        passing = t.call("run_command", clean, reasoning="Verify all tests now pass.", command=f"python {test}")
+        if not passing.startswith("exit code 0"):
+            return None
+        return t.answer(f"Fixed `{target[0]}` in {module}.py (`{bad}` -> `{good}`) and verified `python {test}` passes.")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+FAMILIES = [(fix_trace, 0.30), (multifile_fix_trace, 0.15), (recovery_fix_trace, 0.10),
+            (explore_trace, 0.15), (create_trace, 0.10), (computer_trace, 0.15), (decline_trace, 0.05)]
 
 
 def generate(count, seed=0):

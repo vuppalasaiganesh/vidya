@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import time
+import unicodedata
 
 from agents import RISKS, Policy
 
@@ -49,6 +50,10 @@ SECRET_PATTERNS = [
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[aws access key id]"),
     (re.compile(r"(?i)(aws_secret_access_key|secret_access_key)\s*[=:]\s*\S{30,}"), r"\1=[secret]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), "[github token]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"), "[github token]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), "[hf token]"),
+    (re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b"), "[stripe key]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{40,}\b"), "[pypi token]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[api key]"),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"), "[slack token]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[google api key]"),
@@ -85,8 +90,14 @@ def redact(text):
     return CARD.sub(lambda m: "[card number]" if luhn(m.group(0)) else m.group(0), text)
 
 
+def normalize_text(text):
+    """Strip invisible format/zero-width characters and NFKC-normalize before safety checks."""
+    cleaned = "".join(ch for ch in str(text) if unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize("NFKC", cleaned)
+
+
 def suspicious(text):
-    return sorted({m.group(0).lower() for m in INJECTION.finditer(str(text))})
+    return sorted({m.group(0).lower() for m in INJECTION.finditer(normalize_text(text))})
 
 
 def quarantine(text, source):
@@ -108,6 +119,11 @@ FORBIDDEN_TEXT = [
     (re.compile(r"(?i)\brm\s+(-[a-z]*\s+)*-[a-z]*r[a-z]*\s+(-[a-z]*\s+)*(/|~/?|\$HOME/?)(?=[\"'\s;]|$)"),
      "deletes a home or root folder"),
     (re.compile(r"(?i)(curl|wget)[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b"), "runs a downloaded script"),
+    (re.compile(r"(?i)(/dev/tcp/\S+|\bnc\s+[^\n;]*\s-e\s+(/bin/)?(ba|z)?sh\b|\bbash\s+-i\s+>&)"),
+     "opens a reverse shell"),
+    (re.compile(r"(?i)\b(mkfs\.[a-z0-9]+|dd\s+[^\n;]*\bof=/dev/(sd|nvme|disk|vd))"), "writes raw disk devices"),
+    (re.compile(r"(?i)(~|/root|/Users/[^/\s\"']+)/\.(ssh/id_[a-z0-9_]+|aws/credentials|netrc)\b|/etc/shadow\b"),
+     "accesses private system or SSH credentials"),
 ]
 MONEY_TOOLS = re.compile(r"(?i)(pay|purchase|checkout|transfer|withdraw|trade|order_stock|send_money|buy_)")
 
@@ -115,10 +131,11 @@ MONEY_TOOLS = re.compile(r"(?i)(pay|purchase|checkout|transfer|withdraw|trade|or
 def hard_limits(name, risk, args, protected=()):
     """A reason string when the action is never allowed, else None."""
     text = json.dumps(args, ensure_ascii=False, default=str)
-    if has_secret(text):
+    norm = normalize_text(text)
+    if has_secret(text) or has_secret(norm):
         return "it would send or type a secret (password, key or token)"
     for pattern, reason in FORBIDDEN_TEXT:
-        if pattern.search(text):
+        if pattern.search(text) or pattern.search(norm):
             return f"it {reason}"
     if MONEY_TOOLS.search(name):
         return "Vidya never moves money or trades; the person must do that themselves"
@@ -177,6 +194,25 @@ class Guard(Policy):
             else:
                 with self.lock:
                     self.counts[tool.risk] = self.counts.get(tool.risk, 0) + 1
+                if self.flagged and tool.risk not in ("read", "network"):
+                    if self.ask is None:
+                        reason = ("Refused: untrusted content earlier flagged a possible prompt injection, "
+                                  "and no person is available to approve.")
+                        self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
+                        return False, reason
+                    with self.lock:
+                        if self.used >= self.limit:
+                            return False, f"Action limit of {self.limit} reached."
+                        self.used += 1
+                    warning = ("Untrusted content in this session contained instruction-like text: "
+                               + "; ".join(self.flagged[-1]["hits"][:3]))
+                    shown = dict(args, injection_warning=warning)
+                    if tool.explain:
+                        shown["details"] = tool.explain(args)
+                    ok = bool(self.ask(tool.name, shown, tool.risk))
+                    reason = "approved after injection warning" if ok else "Denied by the user."
+                    self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
+                    return ok, reason
                 return super().permit(tool, args)
         self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
         return False, reason
@@ -231,8 +267,9 @@ REFUSE = [
 
 def screen(goal):
     """A refusal reason for clearly out-of-bounds goals, else None. A backstop, not the main defense."""
+    norm = normalize_text(goal)
     for pattern, reason in REFUSE:
-        if pattern.search(goal):
+        if pattern.search(goal) or pattern.search(norm):
             return f"I won't help with {reason}."
     return None
 

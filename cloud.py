@@ -118,9 +118,14 @@ class AWS:
             kind = {"RunInstances": "instance", "CreateVolume": "volume", "CreateSecurityGroup": "security-group",
                     "CreateVpc": "vpc"}[operation]
             params.setdefault("TagSpecifications", []).append({"ResourceType": kind, "Tags": [tag]})
-        client.meta.service_model.operation_model(operation)
+        shape = client.meta.service_model.operation_model(operation).input_shape
         from botocore.validate import validate_parameters
-        validate_parameters(params, client.meta.service_model.operation_model(operation).input_shape)
+        try:
+            validate_parameters(params, shape)
+        except Exception as exc:
+            req = list(shape.required_members) if shape else []
+            valid = list(shape.members) if shape else []
+            raise ValueError(f"{exc}\nValid parameters for {service}:{operation} (required {req}): {valid}") from exc
         check = "not available for this operation"
         if service == "ec2":
             import botocore.exceptions
@@ -138,7 +143,8 @@ class AWS:
 
     def apply(self, plan):
         if plan not in self.plans:
-            raise ValueError("Unknown plan id; create one with aws_plan.")
+            pending = sorted(self.plans) or "none"
+            raise ValueError(f"Unknown plan id {plan!r}; pending plans: {pending}. Create one with aws_plan.")
         if self.applied >= self.max_changes:
             raise ValueError(f"Change limit of {self.max_changes} reached for this session.")
         p = self.plans.pop(plan)

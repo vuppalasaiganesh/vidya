@@ -137,6 +137,146 @@ class Workspace:
         rows = [f"{i:5} {line.strip()[:160]}" for i, line in enumerate(text.splitlines(), 1) if rx.match(line)]
         return "\n".join(rows) or "No recognizable definitions."
 
+    def syntax_note(self, full, text):
+        if full.suffix != ".py":
+            return ""
+        try:
+            ast.parse(text)
+            return ""
+        except SyntaxError as exc:
+            return f" Warning: Python syntax error on line {exc.lineno}: {exc.msg}."
+
+    def find_symbol(self, name, path="."):
+        name = (name or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,120}", name):
+            raise ValueError("Give a function, class or variable name.")
+        word = re.compile(rf"\b{re.escape(name)}\b")
+        defs, refs = [], []
+        def_keys = set()
+        for full in self.files(path):
+            try:
+                text = self.text(full)
+            except (ValueError, OSError):
+                continue
+            rel = self.rel(full)
+            lines = text.splitlines()
+            if full.suffix == ".py" and name in text:
+                try:
+                    tree = ast.parse(text)
+                except SyntaxError:
+                    tree = None
+                if tree is not None:
+                    for node in ast.walk(tree):
+                        lineno = None
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                            lineno = node.lineno
+                        elif isinstance(node, ast.Assign):
+                            for target in node.targets:
+                                if isinstance(target, ast.Name) and target.id == name:
+                                    lineno = node.lineno
+                        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+                            lineno = node.lineno
+                        if lineno is not None and (rel, lineno) not in def_keys and 1 <= lineno <= len(lines):
+                            def_keys.add((rel, lineno))
+                            defs.append(f"{rel}:{lineno}: {lines[lineno - 1].strip()[:180]}")
+            for lineno, line in enumerate(lines, 1):
+                if (rel, lineno) in def_keys:
+                    continue
+                if word.search(line):
+                    refs.append(f"{rel}:{lineno}: {line.strip()[:180]}")
+                    if len(refs) >= 45:
+                        break
+        if not defs and not refs:
+            return f"No definitions or references for {name}."
+        parts = []
+        if defs:
+            parts.append("Definitions:\n" + "\n".join(defs[:20]))
+        if refs:
+            parts.append("References:\n" + "\n".join(refs[:40]))
+        return "\n".join(parts)
+
+    def _file_summary(self, full):
+        try:
+            text = self.text(full)
+        except (ValueError, OSError):
+            return [], []
+        symbols, imports = [], []
+        if full.suffix == ".py":
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                return [], []
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    methods = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                               and not n.name.startswith("__")][:4]
+                    suffix = f"({', '.join(methods)})" if methods else ""
+                    symbols.append(f"class {node.name}{suffix}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    args = ", ".join(a.arg for a in node.args.args[:4])
+                    symbols.append(f"def {node.name}({args})")
+                elif isinstance(node, ast.Import):
+                    imports.extend(a.name.split(".")[0] for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imports.append(node.module.split(".")[0])
+        else:
+            rx = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|def|fn|func|interface|type|struct)\s+(\w+)")
+            for line in text.splitlines()[:250]:
+                m = rx.match(line)
+                if m:
+                    symbols.append(m.group(1))
+        return symbols[:10], imports
+
+    def repo_map(self, query="", limit=60, max_chars=2400):
+        all_files = list(self.files())
+        if not all_files:
+            return "(empty project)"
+        keywords = {w for w in re.findall(r"[A-Za-z0-9_]{3,}", (query or "").lower())}
+        stems = {f.stem for f in all_files if f.suffix == ".py"}
+        scored = []
+        for full in all_files:
+            rel = self.rel(full)
+            symbols, imports = self._file_summary(full)
+            local_imports = [m for m in dict.fromkeys(imports) if m in stems and m != full.stem][:4]
+            blob = (rel + " " + " ".join(symbols)).lower()
+            score = sum(2 if kw in rel.lower() else 1 for kw in keywords if kw in blob)
+            if symbols:
+                score += 0.2
+            scored.append((score, rel, symbols, local_imports))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        lines, total = [], 0
+        for _, rel, symbols, local_imports in scored[:limit]:
+            detail = ""
+            if symbols and total < max_chars - 200:
+                detail = ": " + ", ".join(symbols[:6])
+                if local_imports:
+                    detail += " [uses " + ", ".join(local_imports) + "]"
+            row = (rel + detail)[:220]
+            if total + len(row) + 1 > max_chars:
+                row = rel
+            lines.append(row)
+            total += len(row) + 1
+        if len(all_files) > limit:
+            lines.append(f"... {len(all_files) - limit} more files")
+        return "\n".join(lines)
+
+    def detect_test_command(self):
+        if ((self.root / "pytest.ini").exists() or (self.root / "pyproject.toml").exists()
+                or (self.root / "tests").is_dir()):
+            return "python -m pytest -q"
+        mk = self.root / "Makefile"
+        if mk.exists() and "test:" in mk.read_text(encoding="utf-8", errors="ignore"):
+            return "make test"
+        if any(self.root.glob("test_*.py")):
+            return "python -m unittest discover -s . -p test_*.py"
+        if (self.root / "package.json").exists():
+            return "npm test"
+        if (self.root / "Cargo.toml").exists():
+            return "cargo test"
+        if (self.root / "go.mod").exists():
+            return "go test ./..."
+        return None
+
     def remember(self, full):
         key = self.rel(full)
         if key not in self.originals:
@@ -151,23 +291,54 @@ class Workspace:
         self.remember(full)
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_text(content, encoding="utf-8")
-        return f"Wrote {self.rel(full)} ({len(content.splitlines())} lines)."
+        return f"Wrote {self.rel(full)} ({len(content.splitlines())} lines)." + self.syntax_note(full, content)
 
     def edit_file(self, path, old, new):
         full = self.writable(path)
         text = self.text(full)
         count = text.count(old) if old else 0
-        if count != 1:
+        updated = None
+        if count == 1:
+            updated = text.replace(old, new, 1)
+        elif count == 0 and old:
+            # Fallback 1: strip read_file line-number prefixes copied accidentally by small models.
+            ln_rx = re.compile(r"^\s{0,4}\d+\s(.*)$")
+            old_lines = old.splitlines(keepends=True)
+            if old_lines and all(not l.strip() or ln_rx.match(l.rstrip("\r\n")) for l in old_lines):
+                strip_old = "".join((ln_rx.match(l.rstrip("\r\n")).group(1) + l[len(l.rstrip("\r\n")):])
+                                    if l.strip() else l for l in old_lines)
+                if strip_old and text.count(strip_old) == 1:
+                    new_lines = new.splitlines(keepends=True)
+                    if new_lines and all(not l.strip() or ln_rx.match(l.rstrip("\r\n")) for l in new_lines):
+                        new = "".join((ln_rx.match(l.rstrip("\r\n")).group(1) + l[len(l.rstrip("\r\n")):])
+                                      if l.strip() else l for l in new_lines)
+                    updated = text.replace(strip_old, new, 1)
+            # Fallback 2: unique match ignoring trailing whitespace on each line.
+            if updated is None:
+                needle = [l.rstrip() for l in old.splitlines()]
+                hay = text.splitlines(keepends=True)
+                hay_stripped = [l.rstrip("\r\n").rstrip() for l in hay]
+                hits = [i for i in range(len(hay) - len(needle) + 1)
+                        if needle and hay_stripped[i:i + len(needle)] == needle]
+                if len(hits) == 1:
+                    at = hits[0]
+                    eol = "\r\n" if "\r\n" in text else "\n"
+                    rep = new
+                    if hay[at + len(needle) - 1].endswith(("\n", "\r")) and not rep.endswith(("\n", "\r")):
+                        rep += eol
+                    updated = "".join(hay[:at]) + rep + "".join(hay[at + len(needle):])
+        if updated is None:
             near = ""
             first = old.strip().splitlines()[0] if old.strip() else ""
             if count == 0 and first:
-                lines = [l for l in text.splitlines() if first.strip()[:40] in l][:3]
-                near = " Similar lines: " + " | ".join(l.strip()[:120] for l in lines) if lines else ""
+                matches = [f"line {i}: {l.strip()[:120]}" for i, l in enumerate(text.splitlines(), 1)
+                           if first.strip()[:40] in l][:3]
+                near = " Similar lines: " + " | ".join(matches) if matches else ""
             raise ValueError(f"old text must appear exactly once in {path}; found {count}.{near} "
                              "Read the file and copy the exact text, with more context if needed.")
         self.remember(full)
-        full.write_text(text.replace(old, new, 1), encoding="utf-8")
-        return f"Edited {self.rel(full)}."
+        full.write_text(updated, encoding="utf-8")
+        return f"Edited {self.rel(full)}." + self.syntax_note(full, updated)
 
     def run_command(self, command):
         argv = shlex.split(command) if isinstance(command, str) else []
@@ -233,6 +404,9 @@ class Workspace:
                         path=("string", "Folder or file"), glob=("string", "File-name glob")), self.search),
             Tool("outline", "List the classes and functions defined in a file with line numbers.",
                  schema(["path"], path=("string", "File path")), self.outline),
+            Tool("find_symbol", "Find where a function, class or variable is defined and used across the project.",
+                 schema(["name"], name=("string", "Symbol name"), path=("string", "Optional folder")),
+                 self.find_symbol),
             Tool("show_changes", "Show a unified diff of every change made so far.", schema(), self.show_changes),
         ]
         if write:
@@ -266,15 +440,54 @@ Project files:
 {tree}"""
 
 
+def traceback_context(ws, output):
+    """Extract short numbered snippets around workspace file:line locations in test failures."""
+    hits = []
+    seen = set()
+    for pattern in (r'File "([^"]+)", line (\d+)', r'([A-Za-z0-9_./-]+\.py):(\d+):'):
+        for raw_path, raw_line in re.findall(pattern, output or ""):
+            try:
+                candidate = Path(raw_path)
+                if candidate.is_absolute():
+                    rel = candidate.resolve().relative_to(ws.root).as_posix()
+                else:
+                    rel = ws.rel(ws.path(raw_path))
+                lineno = int(raw_line)
+            except ValueError:
+                continue
+            key = (rel, lineno)
+            if key not in seen:
+                seen.add(key)
+                hits.append(key)
+            if len(hits) >= 3:
+                break
+        if len(hits) >= 3:
+            break
+    if not hits:
+        return ""
+    blocks = []
+    for rel, lineno in hits:
+        try:
+            snippet = ws.read_file(rel, max(1, lineno - 3), lineno + 3)
+            blocks.append(f"--- {rel} (around line {lineno}) ---\n{snippet}")
+        except ValueError:
+            continue
+    return ("\nRelevant code around failure:\n" + "\n".join(blocks)) if blocks else ""
+
+
 class CodingAgent:
     def __init__(self, brain, workspace, policy):
         self.brain, self.ws, self.policy = brain, workspace, policy
 
-    def solve(self, task, test=None, steps=24, repairs=2, event=None, emit=None, write=True, execute=True):
-        system = CODER.format(root=self.ws.root.name, tree=self.ws.tree())
+    def solve(self, task, test=None, steps=24, repairs=2, event=None, emit=None, write=True, execute=True, plan=False):
+        system = CODER.format(root=self.ws.root.name, tree=self.ws.repo_map(task))
+        if not test and execute:
+            hint = self.ws.detect_test_command()
+            if hint:
+                system += f"\nSuggested check command if needed: {hint}"
         tools = self.ws.tools(write, execute)
         goal = task + (f"\nCheck your work with: {test}" if test else "")
-        out = run(self.brain, system, goal, tools, self.policy, event, steps, emit)
+        out = run(self.brain, system, goal, tools, self.policy, event, steps, emit, plan=plan)
         total, check = out["steps"], None
         for _ in range(repairs if test and execute else 0):
             if out["stopped"] != "answered":
@@ -290,7 +503,9 @@ class CodingAgent:
             if check.startswith("exit code 0"):
                 break
             history = out["messages"][1:] + [dict(role="assistant", content=out["answer"] or "Done.")]
-            out = run(self.brain, system, f"The check `{test}` still fails:\n{check[-3000:]}\nFix it.",
+            focus = traceback_context(self.ws, check)
+            out = run(self.brain, system, f"The check `{test}` still fails:\n{check[-3000:]}{focus}\n"
+                      "Fix it. Check callers across files with find_symbol, or use undo if your edit broke unrelated tests.",
                       tools, self.policy, event, steps, emit, history=history)
             total += out["steps"]
         return dict(answer=out["answer"], stopped=out["stopped"], steps=total,

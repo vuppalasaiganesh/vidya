@@ -383,30 +383,57 @@ class Browser:
             self.seen = {}
             raise ValueError(f"Blocked redirect to {current}: {exc}") from exc
 
+    def _format_element(self, e):
+        line = f"[{e['id']}] {e['tag']}{'/' + e['type'] if e['type'] else ''} {e['label']!r}"
+        if e.get("href"):
+            line += f" -> {e['href'][:80]}"
+        if e.get("options"):
+            opts = ", ".join(o.get("label") or o.get("value", "") for o in e["options"][:8])
+            line += f" [options: {opts}]"
+        if e.get("frame"):
+            line += f" (frame: {e['frame']})"
+        return line
+
+    def _preview(self, limit=12):
+        try:
+            items = self.b.elements()
+        except Exception:
+            self.seen = {}
+            return ""
+        self.seen = {e["id"]: e for e in items}
+        if not items:
+            return ""
+        lines = [self._format_element(e) for e in items[:limit]]
+        more = f"\n... ({len(items) - limit} more; call elements to filter)" if len(items) > limit else ""
+        return "\n\nInteractive elements:\n" + "\n".join(lines) + more
+
     def open(self, url):
         self.b.goto(allowed_url(url, self.domains, self.allow_private))
         self._verify_current_url()
-        self.seen = {}
         self._last_element = None
-        return f"Opened {self.b.url()}\n\n" + self.b.text()[:self.open_chars]
+        preview = self._preview()
+        return f"Opened {self.b.url()}\n\n" + self.b.text()[:self.open_chars] + preview
 
     def read(self):
         return f"{self.b.url()}\n\n{self.b.text()}"
 
-    def elements(self):
+    def elements(self, query=None):
         self.seen = {e["id"]: e for e in self.b.elements()}
-        lines = []
-        for e in self.seen.values():
-            line = f"[{e['id']}] {e['tag']}{'/' + e['type'] if e['type'] else ''} {e['label']!r}"
-            if e.get("href"):
-                line += f" -> {e['href'][:80]}"
-            if e.get("options"):
-                opts = ", ".join(o.get("label") or o.get("value", "") for o in e["options"][:8])
-                line += f" [options: {opts}]"
-            if e.get("frame"):
-                line += f" (frame: {e['frame']})"
-            lines.append(line)
-        return "\n".join(lines) or "No elements."
+        lines = [(e, self._format_element(e)) for e in self.seen.values()]
+        if not lines:
+            return "No elements."
+        q = (query or "").strip().lower()
+        if q:
+            tokens = [t for t in re.findall(r"[a-z0-9_.-]+", q) if t]
+            matched = []
+            for e, line in lines:
+                blob = " ".join(str(e.get(k, "")) for k in ("label", "name", "href", "tag", "type")).lower()
+                if q in blob or any(tok in blob for tok in tokens):
+                    matched.append(line)
+            if matched:
+                return "\n".join(matched)
+            return f"No elements matched {query!r}; top elements on page:\n" + "\n".join(l for _, l in lines[:20])
+        return "\n".join(l for _, l in lines)
 
     def click(self, element):
         e = self._element(element)
@@ -415,8 +442,8 @@ class Browser:
         self.b.click(element)
         self._verify_current_url()
         self._last_element = e
-        self.seen = {}
-        return f"Clicked [{element}] {e['label']!r}. Now at {self.b.url()}. Call elements to continue."
+        preview = self._preview()
+        return f"Clicked [{element}] {e['label']!r}. Now at {self.b.url()}." + preview
 
     def type_into(self, element, text):
         e = self._element(element)
@@ -528,7 +555,7 @@ class Browser:
                  self.open, "network", untrusted=True),
             Tool("read_page_text", "Read the current page's text.", schema(), self.read, "read", untrusted=True),
             Tool("elements", "List clickable and typable elements with ids (including iframes and Shadow DOM).",
-                 schema(), self.elements, "read", untrusted=True),
+                 schema(query=("string", "Optional keyword to filter elements")), self.elements, "read", untrusted=True),
             Tool("click", "Click a link, tab or menu item by id (not submit/buy/delete buttons).",
                  schema(["element"], element=("integer", "Element id")), click, "control"),
             Tool("confirm_click", "Click a button that submits, creates, sends, buys or deletes. Needs approval.",
