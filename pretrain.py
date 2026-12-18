@@ -51,6 +51,7 @@ def train(args, rt, data):
                             foreach=False)
     if args.resume:
         restore(args.resume, net, opt)
+    began, budget = time.monotonic(), args.stop_after_minutes * 60
     for step in range(start+1, args.steps+1):
         tick = time.monotonic()
         net.train()
@@ -69,25 +70,28 @@ def train(args, rt, data):
                 loss = F.cross_entropy(flat, y.reshape(-1))
                 # z-loss keeps the softmax normalizer near 1 and prevents logit drift.
                 objective = loss + 0.01*balance + args.z_loss * flat.float().logsumexp(-1).square().mean()
-            (objective / args.accumulate).backward()
+            rt.backward(objective / args.accumulate)
             value += loss.detach() / args.accumulate
             del logits, flat, loss, objective
-        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, foreach=False)
-        if hasattr(norm, "full_tensor"):
-            norm = norm.full_tensor()
-        if not torch.isfinite(norm).item():
-            raise FloatingPointError(f"Non-finite gradient at {step}")
-        opt.step()
+        try:
+            norm = rt.step(net, opt)
+        except FloatingPointError as exc:
+            raise FloatingPointError(f"Non-finite gradient at {step}") from exc
         mean = rt.sum(value).item()/rt.world
         tokens = per_step * data.cfg.context
-        rt.emit(dict(step=step, loss=mean, grad_norm=norm.item(), lr=lr,
+        rt.emit(dict(step=step, loss=mean, grad_norm=norm, lr=lr,
                      tokens_seen=step*tokens, tokens_s=tokens/(time.monotonic()-tick)), log)
-        if step % args.save_every == 0 or step == args.steps:
+        out_of_time = budget and time.monotonic() - began >= budget
+        if step % args.save_every == 0 or step == args.steps or out_of_time:
             save(rt, args.run, net, opt, dict(config=asdict(data.cfg), dataset=data.id,
                  step=step, cursor=step*per_step, plan=plan))
         if step % args.eval_every == 0 or step == args.steps:
             metrics = evaluate(rt, net, data, "validation", args.eval_windows)
             rt.emit(dict(metrics, step=step), log)
+        if out_of_time and step < args.steps:
+            rt.emit(dict(stopped="time budget", step=step,
+                         resume=str(args.run / f"step-{step:09d}")), log)
+            break
 
 
 def main():
@@ -101,6 +105,8 @@ def main():
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--z-loss", type=float, default=1e-4, help="Auxiliary log-partition penalty")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--stop-after-minutes", type=float, default=0,
+                   help="Save and exit cleanly after this long, to resume in the next session")
     args = p.parse_args()
     if min(args.steps, args.batch, args.accumulate, args.save_every, args.eval_every,
            args.eval_windows) < 1 or not 0 <= args.warmup < args.steps:
@@ -109,6 +115,8 @@ def main():
         p.error("Use a z-loss weight between 0 and 1")
     if not 0 < args.lr < 1:
         p.error("Use a learning rate between 0 and 1")
+    if args.stop_after_minutes < 0:
+        p.error("Use a non-negative time budget")
     with session(args) as (rt, data):
         train(args, rt, data)
 

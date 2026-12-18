@@ -97,15 +97,13 @@ def update(net, opt, rt, seq, mask, scores, plan):
             pred = logits[0, -length:].float()/plan["temperature"]
             nll = F.cross_entropy(pred, seq[i, -length:], reduction="none")
             loss = (nll*mask[i]).sum()*advantage[i]/plan["group"]
-        (loss + 0.01*balance/plan["group"]).backward()
+        rt.backward(loss + 0.01*balance/plan["group"])
         value += loss.detach()
         del pred, logits, nll, loss
-    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., foreach=False)
-    if hasattr(norm, "full_tensor"):
-        norm = norm.full_tensor()
-    if not torch.isfinite(norm).item():
-        raise FloatingPointError("Non-finite policy gradient")
-    opt.step()
+    try:
+        rt.step(net, opt)
+    except FloatingPointError as exc:
+        raise FloatingPointError("Non-finite policy gradient") from exc
     return rt.sum(value).item()/rt.world, True
 
 

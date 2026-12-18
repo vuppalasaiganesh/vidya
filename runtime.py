@@ -21,6 +21,30 @@ class Runtime:
         self.device = device
         self.world = dist.get_world_size() if dist.is_initialized() else 1
         self.rank = dist.get_rank() if dist.is_initialized() else 0
+        # Free cloud GPUs (T4, P100) lack bfloat16: use FP16 autocast with loss scaling.
+        self.half = device.type == "cuda" and not torch.cuda.is_bf16_supported()
+        self.scaler = torch.amp.GradScaler("cuda") if self.half else None
+
+    def backward(self, loss):
+        (self.scaler.scale(loss) if self.scaler else loss).backward()
+
+    def step(self, net, opt, clip=1.0):
+        """Clip and apply gradients. Returns the gradient norm, or None for a step
+        that FP16 loss scaling skipped because of an overflow."""
+        if self.scaler:
+            self.scaler.unscale_(opt)
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, foreach=False)
+        if hasattr(norm, "full_tensor"):
+            norm = norm.full_tensor()
+        finite = torch.isfinite(norm).item()
+        if self.scaler:
+            self.scaler.step(opt)
+            self.scaler.update()
+            return norm.item() if finite else None
+        if not finite:
+            raise FloatingPointError("Non-finite gradient")
+        opt.step()
+        return norm.item()
 
     def barrier(self):
         if self.world > 1:
@@ -40,8 +64,8 @@ class Runtime:
                     f.write(line + "\n")
 
     def precision(self):
-        if self.device.type == "cuda" and torch.cuda.is_bf16_supported():
-            return torch.autocast("cuda", dtype=torch.bfloat16)
+        if self.device.type == "cuda":
+            return torch.autocast("cuda", dtype=torch.float16 if self.half else torch.bfloat16)
         return nullcontext()
 
     def build(self, data, seed):
@@ -80,6 +104,9 @@ def session(args):
         dist.init_process_group("nccl", device_id=device)
     try:
         rt = Runtime(device)
+        if rt.half and world > 1:
+            raise RuntimeError("Multi-GPU training needs bfloat16 GPUs (A100, H100, L4, RTX 30/40). "
+                               "On T4 or P100, train on one GPU.")
         data = Corpus(args.data, verify=args.verify)
         if data.name.startswith("8b") and (not args.allow_8b or world < 2):
             raise ValueError("8B requires --allow-8b and a multi-GPU launch")

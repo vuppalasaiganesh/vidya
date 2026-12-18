@@ -44,6 +44,11 @@ class Mixture(Config):
 FULL = Config()
 PILOT = Config(vocab=4096, width=512, layers=8, heads=8,
                kv_heads=2, hidden=1536, context=256, rope_theta=10000.0)
+# Stepping stones that train on free GPUs (see TRAINING_PLAN.md).
+SMALL = Config(vocab=32768, width=768, layers=12, heads=12, kv_heads=4, hidden=2048,
+               context=1024, rope_theta=10000.0)
+BASE = Config(vocab=32768, width=1024, layers=24, heads=16, kv_heads=4, hidden=2816,
+              context=2048, rope_theta=50000.0)
 
 
 def rope_tables(c, device=None):

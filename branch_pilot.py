@@ -1,4 +1,5 @@
-"""Create an experimental pilot checkpoint without changing source data or weights."""
+"""Branch a trained pilot, small or base checkpoint into its long-context or expert variant,
+without changing source data or weights."""
 import argparse
 from dataclasses import asdict
 import json
@@ -35,11 +36,13 @@ def main():
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--base", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--profile", choices=["pilot-moe","pilot-long","pilot-moe-long"], required=True)
+    variants = sorted(n for n in CONFIGS if "-" in n and not n.startswith("8b"))
+    parser.add_argument("--profile", choices=variants, required=True)
     args = parser.parse_args()
     source = Corpus(args.data)
-    if source.name != "pilot":
-        parser.error("Use the dense TinyStories pilot as input")
+    if source.name not in ("pilot", "small", "base") or not args.profile.startswith(source.name + "-"):
+        parser.error(f"Branch a dense pilot, small or base corpus into one of its own variants, "
+                     f"such as {source.name}-long.")
     parent = read_metadata(args.base, source)
     if min(ends[-1] for ends in source.ends.values()) <= CONFIGS[args.profile].context:
         parser.error("Each split must exceed the new context length")
@@ -52,7 +55,7 @@ def main():
         for entry in split:
             file = entry["file"]
             if Path(file).name != file:
-                raise ValueError("Expected a flat pilot shard directory")
+                raise ValueError("Expected a flat shard directory")
             (folder/file).symlink_to((args.data/file).resolve(strict=True))
     (folder/"tokenizer.json").symlink_to((args.data/"tokenizer.json").resolve(strict=True))
     (folder/"manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2))
