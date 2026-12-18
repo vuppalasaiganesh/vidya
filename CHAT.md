@@ -84,6 +84,8 @@ the Responses API and other optional OpenAI fields are unsupported.
 
 ## Unified assistant
 
+See [live conversations and adaptive reasoning](LIVE.md) for microphone interruptions, camera changes, context fitting and chat branches.
+
 Use the mode selector above the message field. Chat sends a normal message.
 Other modes open an editable prompt in Studio, Tasks or the image tools.
 Continue transfers only the current draft. You still start the operation

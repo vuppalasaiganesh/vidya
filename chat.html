@@ -10,6 +10,7 @@
 <script src="/extras.js" defer></script>
 <script src="/tasks.js" defer></script>
 <script src="/studio.js" defer></script>
+<script src="/conversation.js" defer></script>
 </head>
 <body>
 <header>
@@ -114,6 +115,39 @@
 <button id="downloadReport">Download</button><button id="studioToChat">Add draft to chat</button></div>
 <textarea id="reportEditor" aria-label="Editable draft" rows="9" maxlength="60000" placeholder="Edit the draft here. Use ## headings, - bullets or a pipe table."></textarea>
 </dialog>
+<dialog id="conversation" aria-labelledby="voiceHeading">
+<div class="actions"><h2 id="voiceHeading">Live conversation</h2><button id="endSession">End &amp; close</button></div>
+<p>Audio and sampled frames go to this Vidya server. No tools or automatic chat saves. Use headphones to reduce echo. Closing or hiding the tab stops capture.</p>
+<div id="voiceStrip">
+<span id="pulse" aria-hidden="true"></span>
+<div><strong id="voiceState" role="status">Ready</strong>
+<div id="voiceSensors">Microphone off · Video off</div></div>
+<meter id="level" aria-label="Microphone level" min="0" max="0.15" value="0"></meter>
+</div>
+<div class="studioRow">
+<button id="micSession">Start microphone</button><button id="cutReply" disabled>Interrupt</button>
+<label><input type="checkbox" id="speakSession" checked>Speak replies</label>
+</div>
+<details id="voicePrefs"><summary>Voice and turn settings</summary>
+<div class="studioRow">
+<label>Device voice <select id="deviceVoice"><option value="">Automatic</option></select></label>
+<label>Speed <input type="range" min="0.7" max="1.5" step="0.1" value="1" id="speechRate"></label>
+<label>Pause <select id="endPause"><option value="24">Short</option><option selected value="38">Normal</option><option value="65">Long</option></select></label>
+<label><input type="checkbox" id="barge" checked>Interrupt by speaking</label>
+</div></details>
+<div class="studioRow">
+<button id="sessionCamera">Camera</button><button id="sessionShare">Share screen</button>
+<button id="sessionVideoOff" disabled>Stop video</button>
+<label><input id="watchChanges" type="checkbox" checked>Track changes</label>
+</div>
+<video id="sessionVideo" autoplay muted playsinline hidden></video>
+<p id="sceneNote" hidden></p>
+<div id="voiceLog" role="log" tabindex="0" aria-label="Temporary transcript"></div>
+<textarea id="voiceText" rows="2" maxlength="1500" placeholder="Or type a question…" aria-label="Live question"></textarea>
+<div class="studioRow"><button id="voiceSubmit">Ask</button><button id="voiceKeep" disabled>Add last exchange to chat</button>
+<button id="voiceReset">Clear session</button></div>
+<p id="voiceHint">Interrupt by speaking or press Interrupt. Silence ends a turn. Sessions end after 20 minutes.</p>
+</dialog>
 <main>
 <section id="intro">
 <div class="mark" aria-hidden="true">✳</div>
@@ -123,7 +157,7 @@
 <button data-mode="draft">Write a document</button>
 <button data-mode="research">Research a topic</button>
 <button data-mode="inspect">Inspect code</button>
-<button data-mode="live">Use live view</button>
+<button data-mode="conversation">Talk with Vidya</button>
 </div>
 </section>
 <section id="thread" aria-label="Conversation"></section>
@@ -132,11 +166,14 @@
 <form>
 <div class="modeBar">
 <select id="mode" aria-label="Assistant mode">
-<option value="chat">Chat</option><option value="research">Deep research</option>
+<option value="chat">Chat</option><option value="conversation">Live conversation</option><option value="research">Deep research</option>
 <option value="draft">Write a document</option><option value="inspect">Inspect code</option>
 <option value="code">Edit code</option><option value="team">Software team</option>
 <option value="computer">Control an app</option><option value="art">Create an image</option>
 <option value="photo">Ask about an image</option><option value="live">Live view</option>
+</select>
+<select id="effort" aria-label="Reasoning effort" title="Auto chooses extra review for complex questions">
+<option value="fast">Fast</option><option value="auto" selected>Auto reasoning</option><option value="deep">Deep reasoning</option>
 </select>
 <label><input type="checkbox" id="audit" checked>Check evidence</label>
 <button type="button" id="settingsToggle" aria-expanded="false" aria-controls="settings">Chat settings</button>
@@ -145,16 +182,21 @@
 <div id="settings" hidden>
 <div class="options">
 <label><input type="checkbox" id="persist" checked>Save chat</label>
+<label><input type="checkbox" id="trim" checked>Fit recent turns</label>
+<label>Reply style <select id="styleChoice"><option value="">Default</option><option>Concise</option><option>Step-by-step</option><option>Detailed</option></select></label>
+<button type="button" id="exportChat">Download transcript</button>
 <label><input type="checkbox" id="corrections">Corrections</label>
 <label><input type="checkbox" id="memory" checked>Memory</label>
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>
 <label><input type="checkbox" id="agent">Agent</label>
+<label><input type="checkbox" id="ground">Send questions to Wikipedia</label>
 <label><input type="checkbox" id="review">Model review</label>
 <details><summary>Commands</summary>With --web, /web query searches, /read https://… reads a page and /research query also visits up to two results. These commands go online. Use /calc 3 * 7, /time or /search keywords. Auto tools lets Vidya select one read-only tool per reply.</details>
 </div>
 </div>
 <div class="mediaButtons">
+<button type="button" id="talk">Live voice</button>
 <button type="button" id="dictate" disabled>Dictate</button>
 <button type="button" id="discard" hidden>Discard</button>
 <button type="button" id="imageButton" disabled>Ask about image</button>

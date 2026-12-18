@@ -87,3 +87,27 @@ dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 .audit summary{font-weight:600}
 :focus-visible{outline:2px solid #247569;outline-offset:3px}
 @media(max-width:620px){.modeBar{gap:6px}.modeBar select,.modeBar button{padding:7px 8px}.modeBar button{margin-left:0}footer{max-height:56dvh;overflow:auto}.mediaButtons{gap:4px}#intro{padding-top:24px}}
+.effortNote{display:block;font-size:12px;color:#536762;margin-top:8px}
+#conversation{width:min(94vw,720px);max-height:94dvh}
+#voiceStrip{display:flex;align-items:center;gap:16px;border-radius:16px;background:#e5efea;padding:15px;margin-bottom:14px}
+#voiceStrip meter{width:72px;margin-left:auto}
+#voiceSensors{font-size:12px;margin-top:4px}
+#pulse{width:16px;height:16px;flex-shrink:0;border-radius:50%;background:#899992}
+#pulse.listening{background:#b33525;box-shadow:0 0 0 5px #b335251a}
+#micSession,#voiceSubmit,#talk{color:white;background:var(--ink)}
+#micSession.recording{background:#a53020}
+#voicePrefs{margin:14px 0}
+#voicePrefs .studioRow{margin-top:10px}
+#conversation select{max-width:230px;color:inherit;font:inherit;padding:6px;background:white;border:1px solid var(--line);border-radius:8px}
+#conversation input[type=checkbox]{padding:0}
+#sessionVideo{max-width:100%;max-height:24dvh;border-radius:12px;margin:12px auto}
+#sessionVideo:not([hidden]){display:block}
+#voiceLog{max-height:26dvh;overflow:auto;overscroll-behavior:contain}
+#voiceLog p,#sceneNote{color:#274840;overflow-wrap:anywhere;padding:9px 12px;border-radius:12px;background:#eaf0eb;margin:7px 0}
+#voiceLog p.reply{background:white}
+#voiceHint{font-size:12px;margin-bottom:0}
+#conversation .actions{margin:0;flex-wrap:wrap}
+@media(max-width:580px){#conversation{padding:14px}#conversation button{font-size:13px;padding:8px 10px}#voiceStrip meter{width:42px}}
+
+#settings button,#styleChoice{padding:6px 9px;background:white;border:1px solid var(--line);border-radius:10px;font:13px system-ui;color:var(--ink)}
+#settings .options{row-gap:10px}

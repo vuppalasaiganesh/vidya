@@ -18,6 +18,8 @@ from inference import Engine, prompt_ids
 from artwork import Artist
 from feedback import forget, record
 from grounding import audit_answer
+from adaptive import MODES, refine, request_cache
+from safety import STOP_FILE, has_secret, redact, suspicious
 from documents import pdf_pages
 from knowledge import Library
 from local_media import LocalMedia
@@ -46,7 +48,32 @@ def tool_choice(value, specs):
     return name
 
 
-def request_args(body, engine):
+def recent_turns(messages, engine):
+    """Keep the original system turn and the largest recent suffix of complete text exchanges."""
+    from dialogue import turns, encode_turns
+    if not isinstance(messages, list) or not messages or any(
+            not isinstance(m, dict) or set(m) != {"role", "content"} or m["role"] == "tool"
+            for m in messages):
+        raise ValueError("Automatic context fitting requires plain text turns.")
+    segments = turns(messages, final="prompt")
+    offset = int(segments[0][0] == "system")
+    system = encode_turns(segments[:offset], engine.tok)[0]
+    tail = encode_turns(segments[-1:], engine.tok)[0] + engine.tok.encode("assistant\n").ids
+    room = engine.cfg.context - min(128, engine.cfg.context//4) - len(system) - len(tail)
+    start = len(segments)-1
+    blocks = []
+    while start >= offset+2:
+        pair = encode_turns(segments[start-2:start], engine.tok)[0]
+        if len(pair)>room:
+            break
+        blocks.append(pair)
+        room -= len(pair)
+        start -= 2
+    ids = system + [token for block in reversed(blocks) for token in block] + tail
+    return messages[:offset]+messages[start:], ids, (start-offset)//2
+
+
+def request_args(body, engine, trim=False):
     """Validate an OpenAI-compatible request. Returns ids, limit, temperature, stream, extra."""
     if not isinstance(body, dict) or body.get("model") != engine.name:
         raise ValueError(f"Select {engine.name}.")
@@ -108,12 +135,16 @@ def request_args(body, engine):
     elif fmt["type"] in ("json_object", "json_schema"):
         prefill = "{"
     template = dict(tools=tools if specs else None, choice=choice)
-    ids = prompt_ids(body.get("messages"), engine.tok, **template)
+    omitted = 0
+    if trim and not tools:
+        body["messages"], ids, omitted = recent_turns(body.get("messages"), engine)
+    else:
+        ids = prompt_ids(body.get("messages"), engine.tok, **template)
     prefill_ids = engine.tok.encode(prefill).ids if prefill else []
     room = engine.cfg.context - len(ids) - len(prefill_ids)
     if room < 1:
         raise ValueError("Conversation is full. Start a new chat or shorten the message.")
-    extra = dict(specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
+    extra = dict(omitted=omitted, specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
                  stops=stops, top_p=float(top_p), seed=seed, repetition_penalty=float(rep),
                  usage=options.get("include_usage") is True,
                  parallel=body.get("parallel_tool_calls", True),
@@ -139,13 +170,14 @@ class Handler(BaseHTTPRequestHandler):
         api_key = getattr(self.server, "api_key", None)
         if api_key:
             auth = self.headers.get("Authorization", "")
-            if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:], api_key):
+            if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:].encode(), api_key.encode()):
                 self.error("Invalid or missing Bearer token.", 401)
                 return False
             return True
         hosts = {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
         host = self.headers.get("Host")
-        if host not in hosts or self.headers.get("Origin", "http://"+host) != "http://"+host:
+        if (self.headers.get("Sec-Fetch-Site") == "cross-site" or host not in hosts or
+                self.headers.get("Origin", "http://"+host) != "http://"+host):
             self.send_error(403)
             return False
         return True
@@ -156,9 +188,12 @@ class Handler(BaseHTTPRequestHandler):
         if attachment:
             self.send_header("Content-Disposition", f'attachment; filename="vidya.{attachment}"')
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(self), microphone=(self), display-capture=(self), geolocation=()")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; frame-ancestors 'none'")
+                         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
         self.end_headers()
 
     def reply(self, obj, status=200):
@@ -174,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
         engine = self.server.engine
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
                   "/chat.js": ("chat.js", "text/javascript"),
+                  "/conversation.js": ("conversation.js", "text/javascript"),
+                  "/audio_capture.js": ("audio_capture.js", "text/javascript"),
                   "/media.js": ("media.js", "text/javascript"),
                   "/studio.js": ("studio.js", "text/javascript"),
                   "/tasks.js": ("tasks.js", "text/javascript"),
@@ -199,6 +236,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error("Unknown route", 404)
 
     def media_request(self):
+        if STOP_FILE.exists():
+            return self.error("Local capture processing paused.", 403)
         if self.headers.get_content_type() != "application/octet-stream":
             return self.error("Expected binary media.", 415)
         try:
@@ -211,14 +250,24 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.lock.acquire(blocking=False):
                 return self.error("Wait for the current task to finish.", 429)
             try:
-                if self.path == "/media/transcribe":
+                if self.path.endswith("/transcribe"):
                     result = self.server.media.transcribe(raw)
                 else:
                     # Two-byte big-endian question length, UTF-8 question, image bytes.
                     offset = 2 + int.from_bytes(raw[:2], "big")
                     if offset > 6002 or offset >= size:
                         return self.error("Invalid image payload.")
-                    result = self.server.media.describe(raw[offset:], raw[2:offset].decode("utf8"))
+                    question = raw[2:offset].decode("utf8")
+                    if self.path == "/live/image":
+                        result = self.server.media.describe(raw[offset:], question, limit=72)
+                    else:
+                        result = self.server.media.describe(raw[offset:], question)
+                if self.path.startswith("/live/"):
+                    text = result["text"]
+                    if self.path == "/live/image" and suspicious(text):
+                        return self.error("Instruction-like text detected in shared view. Review before resuming.", 403)
+                    if has_secret(text) or redact(text) != text:
+                        return self.error("Potentially sensitive media. Remove private details.", 403)
             finally:
                 self.server.lock.release()
         except ImportError:
@@ -265,10 +314,12 @@ class Handler(BaseHTTPRequestHandler):
         test, read_only = body.get("test"), body.get("read_only", False)
         if (type(read_only) is not bool or mode not in ("code", "team", "computer") or not isinstance(task, str)
                 or not 0 < len(task.strip()) <= 4000 or not isinstance(auto, list)
-                or set(auto) - {"write", "exec"} or type(steps) is not int or not 1 <= steps <= 60
+                or any(action not in ("write", "exec") for action in auto) or type(steps) is not int or not 1 <= steps <= 60
                 or (test is not None and not isinstance(test, str))):
             return self.error("Send mode code|team|computer, task (1-4000 chars), optional test, "
                               "steps 1-60 and auto drawn from write, exec.")
+        if set(auto) - set(getattr(self.server, "agent_auto", ())):
+            return self.error("Server has not granted this automatic action.", 403)
         refusal = screen(task)
         if refusal:
             return self.error(refusal, 403)
@@ -291,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
             emit(dict(type="approval", id=ident, tool=name, args=args, risk=risk))
             try:
                 for _ in range(1200):
-                    if event.is_set():
+                    if event.is_set() or STOP_FILE.exists():
                         return False
                     if ticket["event"].wait(0.25):
                         return ticket["allow"] and not event.is_set()
@@ -337,7 +388,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.local():
             return
-        if self.path in ("/media/transcribe", "/media/image"):
+        if self.path in ("/live/transcribe", "/live/image", "/live/reply") and self.client_address[0] not in ("127.0.0.1", "::1"):
+            return self.error("Live mode is limited to loopback.", 403)
+        if self.path in ("/media/transcribe", "/media/image", "/live/transcribe", "/live/image"):
             return self.media_request()
         if self.headers.get_content_type() != "application/json":
             return self.error("Use application/json.", 415)
@@ -349,6 +402,9 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 return self.error("Expected JSON object.")
+            if self.path == "/live/reply":
+                from live_session import serve
+                return serve(self, body)
             if self.path == "/studio/run":
                 from reports import serve
                 return serve(self, body)
@@ -369,6 +425,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/feedback/forget":
                 return self.reply({"deleted": forget(self.server.library, body.get("prompt"))})
             if self.path == "/feedback":
+                for field in ("prompt", "answer"):
+                    value = body.get(field)
+                    if isinstance(value, str) and (has_secret(value) or redact(value) != value):
+                        return self.error("Remove sensitive information before saving corrections.", 403)
                 if body.get("approved") is not True:
                     return self.error("Review and approve a corrected answer first.")
                 record(self.server.library, body.get("prompt"), body.get("answer"))
@@ -423,7 +483,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/agents/run":
                 return self.agent_run(body)
             if self.path == "/agents/approve":
-                if type(body.get("allow")) is not bool:
+                if type(body.get("allow")) is not bool or not isinstance(body.get("id"), str):
                     return self.error("Expected a boolean approval.")
                 ticket = self.server.approvals.pop(body.get("id"), None)
                 if ticket is None:
@@ -432,16 +492,30 @@ class Handler(BaseHTTPRequestHandler):
                 ticket["event"].set()
                 return self.reply({})
             if self.path == "/cancel":
-                if isinstance(body, dict) and body.get("id") in self.server.active:
-                    self.server.active[body["id"]].set()
+                if not isinstance(body.get("id"), str):
+                    return self.error("Expected a request ID.")
+                pending = self.server.active.get(body["id"])
+                if pending:
+                    pending.set()
                 return self.reply({})
             if self.path != "/v1/chat/completions":
                 return self.error("Unknown route", 404)
             scoped = getattr(self.server, "scoped_keys", False)
             if scoped and "vidya" in body:
                 return self.error("Scoped chat excludes personal extensions.", 403)
-            local = options(body.pop("vidya", {}))
-            ids, limit, temp, stream, extra = request_args(body, self.server.engine)
+            settings = body.pop("vidya", {})
+            if not isinstance(settings, dict):
+                raise ValueError("Expected an options object.")
+            effort = settings.pop("effort", "fast")
+            if effort not in MODES:
+                raise ValueError("Choose fast, auto or deep effort.")
+            trim = settings.pop("trim", False)
+            if type(trim) is not bool:
+                raise ValueError("trim must be boolean.")
+            local = options(settings)
+            if local["ground"] and not getattr(self.server, "online", False):
+                return self.error("Start with --web or uncheck Wikipedia in Chat settings.", 403)
+            ids, limit, temp, stream, extra = request_args(body, self.server.engine, trim)
         except sqlite3.Error:
             return self.error("Local storage unavailable.", 500)
         except (TypeError, ValueError, RecursionError) as exc:
@@ -451,6 +525,8 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-"+uuid.uuid4().hex
         event = self.server.active[cid] = threading.Event()
         meta = dict(id=cid, created=int(time.time()), model=self.server.engine.name)
+        if extra["omitted"]:
+            meta["vidya_omitted"] = extra["omitted"]
         evidence = []
         def chunk(delta, finish=None, **fields):
             obj = dict(meta, object="chat.completion.chunk", **fields,
@@ -466,6 +542,7 @@ class Handler(BaseHTTPRequestHandler):
             if not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")):
                 ids, evidence = enrich(self.server.engine, self.server.library,
                                        body["messages"], local, event, self.server.online, base_ids=ids,
+                                       allow_compute=getattr(self.server, "compute", False),
                                        **extra["template"])
                 if explicit and not evidence:
                     raise ValueError("Too little context left for the tool result. Start a new chat.")
@@ -477,6 +554,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not stream and evidence:
                     meta["vidya_sources"] = evidence
             specs = extra["specs"]
+            prompt_cache = None
+            if effort != "fast" and question and not explicit and not specs and not extra["prefill"] and not local["review"]:
+                def progress(stage):
+                    if stream:
+                        chunk({}, vidya_stage=stage)
+                engine = self.server.engine
+                prompt_cache = request_cache(engine, ids, question, evidence, effort, limit)
+                ids, effort_report = refine(engine, ids, question, evidence,
+                                            effort, event, limit, progress, prompt_cache)
+                if prompt_cache is not None:
+                    effort_report["draft_prefix_tokens_reused"] = prompt_cache.reused
+                if stream:
+                    chunk({}, vidya_effort=effort_report)
+                else:
+                    meta["vidya_effort"] = effort_report
             hold = Holdback(extra["stops"], tools=bool(specs))
             think = ThinkFilter()
             def emit_piece(piece):
@@ -491,6 +583,8 @@ class Handler(BaseHTTPRequestHandler):
             emit_piece(first)
             count, finish = 0, "stop"
             gen_kw = dict(repetition_penalty=extra["repetition_penalty"]) if extra["repetition_penalty"] != 1.0 else {}
+            if prompt_cache is not None:
+                gen_kw["prompt_cache"] = prompt_cache
             for count, (piece, done) in enumerate(self.server.engine.generate(
                     ids + extra["prefill_ids"], limit, temp, event,
                     extra["top_p"], extra["seed"], **gen_kw), 1):
@@ -587,10 +681,17 @@ if __name__ == "__main__":
     p.add_argument("--workspace", type=Path, help="Project folder coding and team agents may edit")
     p.add_argument("--computer", action="store_true", help="Enable computer control (every action asks)")
     p.add_argument("--allow-app", action="append", default=[], help="App computer control may use")
+    p.add_argument("--compute", action="store_true", help="Enable restricted Python calculations on a trusted local host")
+    p.add_argument("--agent-auto", action="append", choices=("write", "exec"), default=[],
+                   help="Allow API callers to request this automatic action on a trusted local host")
     p.add_argument("--scoped-keys", action="store_true", help="Local API only, use access.py credentials")
     args = p.parse_args()
     if args.scoped_keys and (args.api_key or args.host not in ("127.0.0.1", "localhost")):
         p.error("Scoped keys require loopback and no global API key")
+    if args.compute and args.host not in ("127.0.0.1", "localhost"):
+        p.error("--compute requires a loopback host")
+    if args.agent_auto and (args.host not in ("127.0.0.1", "localhost") or not args.api_key):
+        p.error("--agent-auto requires a loopback host and API key")
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
@@ -607,6 +708,8 @@ if __name__ == "__main__":
         server.engine, server.lock, server.active = engine, threading.Lock(), {}
         server.workspace = args.workspace.expanduser().resolve() if args.workspace else None
         server.computer, server.computer_apps = args.computer, args.allow_app
+        server.agent_auto = args.agent_auto
+        server.compute = args.compute
         server.approvals = {}
         server.audit = args.storage / "agent-audit.jsonl"
         print(f"Vidya chat at http://127.0.0.1:{server.server_port}", flush=True)

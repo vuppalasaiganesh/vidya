@@ -11,9 +11,18 @@ LIMIT = 1_000_000
 REDIRECTS = {301, 302, 303, 307, 308}
 
 
+def public_input(value):
+    from safety import has_secret, normalize_text, redact
+    from urllib.parse import unquote
+    decoded = normalize_text(unquote(value))
+    if has_secret(decoded) or redact(decoded) != decoded:
+        raise ValueError("Remove private keys, passwords or payment data before web use.")
+
+
 def target(url):
     if not isinstance(url, str) or len(url) > 2000 or re.search(r"[\s\\\x00-\x1f]", url):
         raise ValueError("Use a public HTTPS URL.")
+    public_input(url)
     u = urlsplit(url)
     if (u.scheme != "https" or not u.hostname or u.username is not None
             or u.password is not None or u.port not in (None, 443) or "%" in u.hostname):
@@ -113,6 +122,7 @@ def source(title, url, text):
 
 
 def lookup(query):
+    public_input(query)
     from ddgs import DDGS
     if not 0 < len(query.strip()) <= 300:
         raise ValueError("Enter a search query up to 300 characters.")

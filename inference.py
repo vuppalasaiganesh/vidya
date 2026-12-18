@@ -80,6 +80,28 @@ def prompt_ids(messages, tok, tools=None, choice="auto"):
     return ids + tok.encode("assistant\n").ids
 
 
+class PromptCache:
+    """Single request only. Reuse complete prefix chunks across sequential draft passes."""
+    def __init__(self, engine, ids, reserve):
+        self.engine = engine
+        self.prefix = tuple(ids[:max(0, (len(ids)-1)//32*32)])
+        self.capacity = min(engine.cfg.context, len(ids)+reserve)
+        self.layers = {}
+        self.ready = False
+        self.reused = 0
+
+    def begin(self, engine, ids, required):
+        if engine is not self.engine or tuple(ids[:len(self.prefix)]) != self.prefix:
+            raise ValueError("The draft prefix must belong to this request")
+        if required > self.capacity or len(ids) <= len(self.prefix):
+            self.layers.clear()
+            self.ready = False
+            return {}, 0, required
+        start = len(self.prefix) if self.ready else 0
+        self.reused += start
+        return self.layers, start, self.capacity
+
+
 class Engine:
     def __init__(self, root, threads=4, device="cpu", dense=False):
         root = Path(root)
@@ -209,19 +231,23 @@ class Engine:
             probs = torch.zeros_like(probs).scatter(0, order[keep], ranked[keep])
         return torch.multinomial(probs, 1, generator=generator).item()
 
-    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0):
+    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0, prompt_cache=None):
         if not ids or maximum < 1 or len(ids) > self.cfg.context:
             raise ValueError("Expected a nonempty prompt and a positive output budget")
         maximum = min(maximum, self.cfg.context - len(ids) + 1)
         # The final sampled token is never fed back to the model.
         capacity = len(ids) + maximum - 1
-        cache, output, emitted = {}, [], ""
+        cache, offset, output, emitted = {}, 0, [], ""
+        if prompt_cache is not None:
+            cache, offset, capacity = prompt_cache.begin(self, ids, capacity)
         generator = None if seed is None else torch.Generator().manual_seed(seed)
-        for start in range(0, len(ids), 32):
+        for start in range(offset, len(ids), 32):
             if cancelled.is_set():
                 return
             logits = self.forward(ids[start:start+32], cache, start, capacity=capacity,
                                   project_logits=start+32 >= len(ids))
+        if prompt_cache is not None and cache is prompt_cache.layers:
+            prompt_cache.ready = True
         for i in range(maximum):
             if cancelled.is_set():
                 return

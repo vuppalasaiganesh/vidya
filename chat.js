@@ -54,13 +54,17 @@ function message(role, text) {
     if (content.textContent.length > 500) $('notice').textContent = 'First 500 characters copied. Edit before saving.';
   };
   row.append(remember);
+  const branch=document.createElement('button');
+  branch.textContent=role==='user'?'Edit in new chat':'Retry in new chat';
+  branch.onclick=()=>branchFrom(row,role);
+  row.append(branch);
   $('thread').append(row);
   main.scrollTop = main.scrollHeight;
   return content;
 }
 
 function busy(on) {
-  for (const key of ['mode','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
+  for (const key of ['trim','ground','styleChoice','exportChat','mode','talk','effort','audit','memory','corrections','documents','tools','library','past','persist','artButton','agent','review']) $(key).disabled = on;
   $('clear').disabled = $('temp').disabled = $('input').disabled = on;
   $('send').textContent = on ? 'Stop' : 'Send ↑';
   $('send').disabled = false;
@@ -79,10 +83,25 @@ async function cancel(job) {
 }
 
 async function stream(job, messages, reply) {
+  const turns=messages.map(({role,content})=>({role,content}));
+  job.omitted=0;
+  if ($('trim').checked) {
+    let bytes=new Blob([JSON.stringify(turns.at(-1))]).size;
+    let start=turns.length-1;
+    while (start>=2) {
+      bytes+=new Blob([JSON.stringify(turns.slice(start-2,start))]).size;
+      if (bytes>235000) break;
+      start-=2;
+    }
+    job.omitted=start/2;
+    turns.splice(0,start);
+  }
+  const style=$('styleChoice').value;
+  if (style) turns.unshift({role:'system',content:'Preferred reply style is '+style+'. Follow the requested format.'});
   const response = await post('/v1/chat/completions', {
-    model: model.id, messages:messages.map(({role,content})=>({role,content})), temperature: Number($('temp').value), stream: true,
+    model: model.id, messages:turns, temperature: Number($('temp').value), stream: true,
     max_tokens: Math.min(512, model.context),
-    vidya: {audit:$('audit').checked, corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
+    vidya: {trim:$('trim').checked, ground:$('ground').checked, effort:$('effort').value, audit:$('audit').checked, corrections:$('corrections').checked, memory:$('memory').checked, documents:$('documents').checked, tools:$('tools').checked, agent:$('agent').checked, review:$('review').checked}
   });
   if (!response.ok) throw Error((await response.json()).error.message);
   const reader = job.reader = response.body.getReader();
@@ -101,7 +120,13 @@ async function stream(job, messages, reply) {
       if (part.error) throw Error(part.error.message);
       if (!job.id) {
         job.id = part.id;
+        job.omitted+=part.vidya_omitted||0;
         if (job.stopped) void cancel(job);
+      }
+      if (part.vidya_stage && !job.stopped) $('status').textContent=part.vidya_stage+'…';
+      if (part.vidya_effort) {
+        job.effort=part.vidya_effort;
+        if (!job.stopped) $('status').textContent='Writing the answer…';
       }
       if (part.vidya_sources) { job.sources = part.vidya_sources; showSources(reply, job.sources); }
       if (part.vidya_audit) {
@@ -129,6 +154,9 @@ form.onsubmit = async event => {
   if (!model) return;
   if ($('mode').value !== 'chat') return routeDraft($('mode').value,content);
   if (!content) return;
+  if (/^\/(?:read|web|research)(?:\s|$)/.test(content)) {
+    if (!confirm('This command sends the query or address to the public web. Continue?')) return;
+  } else if ($('ground').checked && !confirm('Allow this question to be sent to Wikipedia?')) return;
   const job = active = {stopped:false};
   const messages = [...historyRows, {role:'user', content}];
   const question = message('user',content);
@@ -139,9 +167,11 @@ form.onsubmit = async event => {
   try {
     await stream(job,messages,reply);
     if (!reply.textContent.trim()) throw Error(job.stopped ? 'Stopped.' : 'No text returned. Try another prompt.');
-    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit}];
+    historyRows = [...messages, {role:'assistant', content:reply.textContent, sources:job.sources, audit:job.audit, effort:job.effort}];
     $('status').textContent = job.stopped ? 'Stopped. Partial reply retained.' :
       job.reason === 'length' ? 'Reply reached the token limit.' : historyHint();
+    if (job.omitted) $('status').textContent+=' '+job.omitted+' older exchanges left out of the model context.';
+    if (job.effort) showEffort(reply,job.effort);
     if (job.audit?.flagged) $('status').textContent+=' Review the evidence warnings.';
     if ($('aloud').checked && !job.stopped) {
       try { playReply(reply.textContent,reply.parentElement.querySelector('.readReply')); }
@@ -173,6 +203,7 @@ $('temp').oninput = () => $('value').textContent = $('temp').value;
 $('clear').onclick = () => {
   stopReading();
   currentChat = null;
+  chatTitle='';
   historyRows = [];
   $('thread').replaceChildren();
   $('intro').hidden = false;
@@ -181,6 +212,46 @@ $('clear').onclick = () => {
   $('status').textContent = historyHint();
   $('input').focus();
 };
+function branchFrom(row,role) {
+  if (active || mediaBusy) return;
+  const index=[...$('thread').children].indexOf(row)-(role==='assistant'?1:0);
+  if (index<0 || !historyRows[index]) return;
+  if ((!$('persist').checked || $('input').value.trim() || !currentChat) &&
+      !confirm('Branch here? Unsaved later messages and your current draft will be left behind.')) return;
+  stopReading();
+  const text=historyRows[index].content;
+  historyRows=historyRows.slice(0,index);
+  currentChat=null;
+  chatTitle='';
+  while ($('thread').children.length>index) $('thread').lastChild.remove();
+  $('intro').hidden=!!index;
+  $('input').value=text;
+  chooseMode('chat');
+  $('status').textContent='New branch. Review the message before sending. The saved original stays in History.';
+}
+$('exportChat').onclick=()=>{
+  if (!historyRows.length || active) return;
+  const text=historyRows.map(r=>(r.role==='assistant'?'Vidya':'You')+'\n'+r.content).join('\n\n');
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));
+  link.download='vidya-conversation.txt';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1500);
+};
+document.addEventListener('keydown',e=>{
+  if (document.querySelector('dialog[open]') || mediaBusy) return;
+  if (e.key==='Escape' && active) { e.preventDefault(); void cancel(active); }
+  if (!active && (e.metaKey || e.ctrlKey) && e.key.toLowerCase()==='k') {
+    e.preventDefault(); $('past').click(); $('filter').focus();
+  }
+});
+function showEffort(content,info) {
+  const note=document.createElement('small');
+  note.className='effortNote';
+  const outcome=info.applied?'Used a draft':info.fallback?'Direct answer · '+info.fallback:'Direct answer';
+  note.textContent=outcome+(info.passes?' · '+info.passes+(info.passes===1?' extra pass · ':' extra passes · ')+info.extra_tokens+' tokens':'');
+  content.parentElement.append(note);
+}
 function showAudit(container, report) {
   const panel=document.createElement('details'), title=document.createElement('summary');
   panel.className='audit '+report.state;
@@ -208,6 +279,7 @@ function showAudit(container, report) {
 }
 
 const destinations={
+  conversation:['voiceText','Talk or type privately. Add a camera or screen only when needed.'],
   research:['brief','Review search queries before sending them online. Requires --web.'],
   draft:['brief','Review your brief, choose a format and edit the result in Studio.'],
   live:['liveQuestion','Review a question before sharing a camera or screen. Requires --vision-model.'],
@@ -229,7 +301,7 @@ function chooseMode(mode) {
   $('modeHelp').textContent=(unavailable(mode)?'Not configured. ':'')+(destinations[mode]?.[1] || '');
   $('input').placeholder=mode==='chat'?'Message Vidya…':'Describe what you need…';
   $('send').textContent=mode==='chat'?'Send ↑':'Continue →';
-  $('audit').disabled=mode!=='chat';
+  $('effort').disabled=$('audit').disabled=mode!=='chat';
   $('input').focus();
 }
 $('mode').onchange=()=>chooseMode($('mode').value);
@@ -254,7 +326,10 @@ function routeDraft(mode,text) {
   const previous=field==='brief'?target.dataset[mode]:target.value;
   if (text && previous && text!==previous && !confirm('Replace the previous text in this tool?')) return;
   let dialog;
-  if (field==='taskGoal') {
+  if (mode==='conversation') {
+    openConversation();
+    dialog=$('conversation');
+  } else if (field==='taskGoal') {
     $('taskMode').value=mode;
     $('tasks').click();
     dialog=$('taskPanel');
@@ -399,7 +474,7 @@ $('file').onchange = async () => {
   finally { $('file').value = ''; }
 };
 
-let currentChat = null, archiveRows = [];
+let currentChat = null, archiveRows = [], chatTitle='';
 const historyHint = () => $('persist').checked ? hint : 'Temporary chat. New messages will not be saved.';
 $('persist').onchange = () => {
   if (historyRows.length && $('persist').checked && !confirm('Save this whole conversation with the next reply?')) {
@@ -427,7 +502,7 @@ function storage(mode, operation) {
 }
 async function saveChat() {
   const id = currentChat || crypto.randomUUID();
-  const record = {id, model:model.id, rows:historyRows, updated:Date.now()};
+  const record = {id, title:chatTitle, model:model.id, rows:historyRows, updated:Date.now()};
   await storage('readwrite',store=>store.put(record));
   currentChat = id;
 }
@@ -435,12 +510,25 @@ async function saveChat() {
 function displayArchive() {
   const key = $('filter').value.trim().toLowerCase();
   $('conversations').replaceChildren();
-  const matches = archiveRows.filter(entry=>entry.rows.some(row=>row.content.toLowerCase().includes(key)));
+  const matches = archiveRows.filter(entry=>(entry.title||"").toLowerCase().includes(key) || entry.rows.some(row=>row.content.toLowerCase().includes(key)));
   $('archiveStatus').textContent = matches.length ? '' : 'No conversations found.';
   for (const entry of matches) {
     const row = document.createElement('section');
     const title = document.createElement('strong');
-    title.textContent = entry.rows[0].content.slice(0,90);
+    title.textContent = entry.title || entry.rows[0].content.slice(0,90);
+    const rename=document.createElement('button');
+    rename.textContent='Rename';
+    rename.onclick=async()=>{
+      const value=prompt('Conversation title',title.textContent);
+      if (!value?.trim()) return;
+      const updated={...entry,title:value.trim().slice(0,100)};
+      try {
+        await storage('readwrite',store=>store.put(updated));
+        entry.title=updated.title;
+        if (entry.id===currentChat) chatTitle=entry.title;
+        displayArchive();
+      } catch { $('archiveStatus').textContent='Could not rename conversation.'; }
+    };
     const details = document.createElement('p');
     details.textContent = entry.model+' · '+new Date(entry.updated).toLocaleString();
     const resume = document.createElement('button');
@@ -449,11 +537,13 @@ function displayArchive() {
       if (!$('persist').checked && historyRows.length && !confirm('Leave this temporary conversation?')) return;
       $('clear').click();
       currentChat = entry.id;
+      chatTitle=entry.title||'';
       historyRows = entry.rows;
       for (const turn of historyRows) {
         const content = message(turn.role,turn.content);
         if (turn.sources) showSources(content,turn.sources);
         if (turn.audit) showAudit(content.parentElement,turn.audit);
+        if (turn.effort) showEffort(content,turn.effort);
       }
       $('archive').close();
       main.scrollTop = main.scrollHeight;
@@ -470,7 +560,7 @@ function displayArchive() {
         displayArchive();
       } catch { $('archiveStatus').textContent = 'Could not delete conversation.'; }
     };
-    row.append(title,details,resume,remove);
+    row.append(title,details,resume,rename,remove);
     $('conversations').append(row);
   }
 }

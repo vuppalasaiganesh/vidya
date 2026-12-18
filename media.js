@@ -43,8 +43,8 @@ function playReply(text, button) {
 $('aloud').onchange = () => { if (!$('aloud').checked) stopReading(); };
 synth?.getVoices();
 
-async function sendMedia(route, bytes) {
-  const response = await fetch('/media/'+route, {
+async function sendMedia(route, bytes, liveMode=false) {
+  const response = await fetch((liveMode?'/live/':'/media/')+route, {
     method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:bytes
   });
   const result = await response.json();
@@ -103,6 +103,7 @@ $('dictate').onclick = async () => {
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
       throw Error('Microphone recording is unavailable in this browser.');
     stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    if (document.hidden) throw Error("Return to the tab to start recording.");
     const recorder = new MediaRecorder(stream);
     const job = recording = {stream,recorder,discard:false};
     const chunks = [];

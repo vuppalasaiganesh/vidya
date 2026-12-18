@@ -11,11 +11,15 @@ python chat.py /path/to/vidya-int4 --web --art-model /path/to/stable-diffusion
 
 ## Review an answer or delegate a task
 
-**Check answer** adds two local passes before the final generation. Vidya
+**Model review** adds two local passes before the final generation. Vidya
 drafts a possible answer and checks it against the question, recent turns
 and available evidence. The final model can use the resulting suggestion
 when it fits. This costs extra time. The same model can repeat its errors.
 There is no independent proof of correctness.
+
+Chat Agent does not enable online search. Wikipedia lookup requires
+--web and an explicit grounding request. HTTP Python calculations require
+--compute on loopback. See [live and chat permissions](LIVE.md#permission-boundaries).
 
 **Agent** supersedes Auto tools. It selects up to four sequential read-only
 actions, using previous results to select the next call. A repeated action,

@@ -94,7 +94,7 @@ def plan(engine, question, docs, event):
     if room < 24:
         return {}
     raw = "".join(piece for piece, _ in engine.generate(ids, min(room, 120), 0, event))
-    raw = split_thinking(raw)[1] or raw
+    raw = split_thinking(raw)[1]
     try:
         result = json.loads(raw)
     except (ValueError, RecursionError):
@@ -119,7 +119,7 @@ def invoke(call, library, docs):
     raise ValueError("Unknown tool, unavailable document access or invalid argument.")
 
 
-def enrich(engine, library, messages, opts, event, online=False, base_ids=None, **template):
+def enrich(engine, library, messages, opts, event, online=False, base_ids=None, allow_compute=False, **template):
     from boost import needs_facts
     from reasoning import agent, review
     question = messages[-1]["content"].strip()
@@ -135,12 +135,14 @@ def enrich(engine, library, messages, opts, event, online=False, base_ids=None, 
     if command in ("/calc", "/compute", "/time", "/search"):
         if command == "/search" and not docs:
             raise ValueError("Enable Documents for /search.")
+        if command == "/compute" and not allow_compute:
+            raise ValueError("Enable --compute for local Python.")
         rows = invoke(dict(name=command[1:], argument=argument), library, docs)
     elif opts.get("agent"):
-        rows = agent(engine, library, question, docs, event)
+        rows = agent(engine, library, question, docs, event, allow_compute=allow_compute)
     elif opts["tools"]:
         call = plan(engine, question, docs, event)
-        if call:
+        if call and (allow_compute or call.get("name") != "compute"):
             try:
                 rows = invoke(call, library, docs)
             except ValueError:
@@ -161,8 +163,10 @@ def enrich(engine, library, messages, opts, event, online=False, base_ids=None, 
     else:
         rows.extend(memories)
     factual = needs_facts(question)
-    if (opts.get("ground") or (factual and opts.get("agent"))) and online and not any(r["kind"] == "web" for r in rows):
+    if opts.get("ground") and online and not any(r["kind"] == "web" for r in rows):
         try:
+            from public_web import public_input
+            public_input(question)
             from research import wikipedia
             wiki = wikipedia(question)
             if wiki and wiki != "No Wikipedia results.":
@@ -194,8 +198,14 @@ def fit(engine, messages, rows, uncertain=False, base_ids=None, **template):
         if len(trial) <= ceiling:
             prefix += note
             ids = trial
+    from safety import redact, suspicious
     for row in rows:
-        label = f"[{len(accepted)+1}] {row['title']}"
+        title = " ".join(redact(row["title"]).replace("<eos>", "").split())[:140]
+        text = redact(row["text"]).replace("<eos>", "")
+        if row["kind"] in ("web", "document") and (suspicious(title) or suspicious(text)):
+            continue
+        row = dict(row, title=title, text=text)
+        label = f"[{len(accepted)+1}] {title}"
         if row["kind"] == "document":
             label += f" (page {row['page']}, part {row['part']})" if "page" in row else f" (part {row['part']})"
         sizes = (len(row["text"]),) if row["kind"] == "correction" else (480, 240, 120, 60)

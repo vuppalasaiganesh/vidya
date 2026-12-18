@@ -111,12 +111,13 @@ python chat.py exports/vidya-8b-int4 --workspace ~/projects/app --computer --all
 
 ```json
 {"mode": "code", "task": "Fix the failing test", "test": "python -m pytest -q",
- "steps": 24, "auto": ["write"], "read_only": false}
+ "steps": 24, "auto": [], "read_only": false}
 ```
 
 * `mode` is `code`, `team` or `computer`.
-* `auto` may contain only `write` and `exec`. Over HTTP, computer control
-  always asks for every action.
+* `auto` defaults to empty. Each requested risk needs a matching
+  `--agent-auto write` or `--agent-auto exec` at startup, loopback binding
+  and a global API key. Computer control always asks for every action.
 
 Events have a `type`:
 

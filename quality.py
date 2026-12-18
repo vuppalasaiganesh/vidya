@@ -23,7 +23,8 @@ def validate(cases):
     return cases
 
 
-def evaluate(engine, cases, event, limit=64):
+def evaluate(engine, cases, event, limit=64, effort="fast"):
+    from adaptive import refine, request_cache
     from inference import prompt_ids
     validate(cases)
     signature = json.dumps([1, cases, limit], sort_keys=True).encode()
@@ -35,10 +36,13 @@ def evaluate(engine, cases, event, limit=64):
         if len(ids) + limit > engine.cfg.context:
             raise ValueError(f"Case exceeds context: {case['id']}")
         start = time.perf_counter()
+        cache = request_cache(engine, ids, case["prompt"], [], effort, limit)
+        ids, plan = refine(engine, ids, case["prompt"], [], effort, event, limit, prompt_cache=cache)
+        options = {"prompt_cache": cache} if cache is not None else {}
         pieces = []
         first = None
         tokens = 0
-        for piece, finish in engine.generate(ids, limit, 0.0, event):
+        for piece, finish in engine.generate(ids, limit, 0.0, event, **options):
             if piece and first is None:
                 first = time.perf_counter() - start
             tokens += int(finish != "stop")
@@ -49,12 +53,18 @@ def evaluate(engine, cases, event, limit=64):
         answer = "".join(pieces).strip()
         cfg = engine.cfg
         element_bytes = 4 if engine.device.type == "cpu" else 2
-        cache_bytes = 2 * cfg.layers * cfg.kv_heads * (cfg.width // cfg.heads) * (len(ids)+limit-1) * element_bytes
-        rows.append(dict(prompt_tokens=len(ids), kv_bytes_estimate=cache_bytes, id=case["id"], answer=answer, passed=answer == case["exact"].strip(),
+        capacity = max(len(ids)+limit-1, cache.capacity if cache else 0)
+        cache_bytes = 2 * cfg.layers * cfg.kv_heads * (cfg.width // cfg.heads) * capacity * element_bytes
+        plan["prefix_tokens_reused"] = cache.reused if cache else 0
+        cache = None
+        options.clear()
+        rows.append(dict(reasoning=plan, prompt_tokens=len(ids), kv_bytes_estimate=cache_bytes, id=case["id"], answer=answer, passed=answer == case["exact"].strip(),
                          seconds=elapsed, first_text_seconds=first, tokens=tokens))
     duration = sum(r["seconds"] for r in rows)
     firsts = [row["first_text_seconds"] for row in rows if row["first_text_seconds"] is not None]
-    return dict(mean_first_text_seconds=mean(firsts) if firsts else None,
+    return dict(effort=effort, extra_tokens=sum(row["reasoning"]["extra_tokens"] for row in rows),
+                prefix_tokens_reused=sum(row["reasoning"]["prefix_tokens_reused"] for row in rows),
+                mean_first_text_seconds=mean(firsts) if firsts else None,
                 max_kv_bytes_estimate=max(row["kv_bytes_estimate"] for row in rows),
                 suite=hashlib.sha256(signature).hexdigest(), bundle=engine.fingerprint,
                 device=str(engine.device), limit=limit, created=time.time(), cases=rows,
@@ -67,7 +77,8 @@ def compare(current, previous):
     if current["suite"] != previous["suite"]:
         raise ValueError("Baseline suite or decoding settings differ")
     old = {r["id"]: r["passed"] for r in previous["cases"]}
-    return dict(accuracy_change=current["accuracy"] - previous["accuracy"],
+    return dict(baseline_effort=previous.get("effort", "fast"), current_effort=current.get("effort", "fast"),
+                accuracy_change=current["accuracy"] - previous["accuracy"],
                 regressions=[r["id"] for r in current["cases"] if old[r["id"]] and not r["passed"]],
                 gains=[r["id"] for r in current["cases"] if not old[r["id"]] and r["passed"]])
 
@@ -79,11 +90,12 @@ def main():
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--suite", type=Path, default=DEFAULT)
     parser.add_argument("--device", choices=["cpu", "cuda", "mps", "auto"], default="cpu")
+    parser.add_argument("--effort", choices=["fast", "auto", "deep"], default="fast")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     cases = validate(json.loads(args.suite.read_text()))
-    result = evaluate(Engine(args.bundle, device=args.device), cases, threading.Event())
+    result = evaluate(Engine(args.bundle, device=args.device), cases, threading.Event(), effort=args.effort)
     if args.baseline:
         result["comparison"] = compare(result, json.loads(args.baseline.read_text()))
     with args.out.open("x") as out:

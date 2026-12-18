@@ -10,6 +10,8 @@ import threading
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 import unittest
+import unittest.mock
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -179,6 +181,28 @@ class ServerChecks(unittest.TestCase):
         events = [json.loads(line[6:]) for line in raw.split("\n\n") if line.startswith("data: {")]
         self.assertEqual([x["vidya_audit"] for x in events if "vidya_audit" in x], [report])
         self.assertNotIn("vidya_audit", self.post(path, self.chat()))
+
+    def test_live_isolation(self):
+        self.engine.script = ["<think>private draft</think>Visible reply."]
+        with unittest.mock.patch("live_session.STOP_FILE") as stop:
+            stop.exists.return_value = False
+            output = self.post("/live/reply", dict(question="/web example"), raw=True)
+        records = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual("".join(row.get("text", "") for row in records), "Visible reply.")
+        self.assertTrue(records[-1]["done"])
+        self.assertFalse(self.server.active)
+        self.assertFalse(self.server.lock.locked())
+
+    def test_automatic_approval_requires_server_grant(self):
+        self.server.workspace = "."
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.post("/agents/run", dict(mode="code", task="Edit file", auto=["write"]))
+        self.assertEqual(denied.exception.code, 403)
+
+    def test_adaptive_report(self):
+        result = self.post("/v1/chat/completions", self.chat(vidya=dict(effort="deep")))
+        self.assertEqual(result["vidya_effort"]["passes"], 2)
+        self.assertEqual(result["choices"][0]["message"]["content"], "Hello")
 
     def test_tool_call_response(self):
         self.engine.script = ['<tool_call>{"name":"get_weather",', '"arguments":{"city":"Pune"}}</tool_call>']

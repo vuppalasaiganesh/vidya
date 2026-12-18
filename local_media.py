@@ -57,7 +57,7 @@ class LocalMedia:
             raise ValueError("No speech detected. Try again closer to the microphone.")
         return {"text": text, "language": info.language}
 
-    def describe(self, raw, question):
+    def describe(self, raw, question, limit=192):
         if not self.vision:
             raise ValueError("Start Vidya with --vision-model to enable image questions.")
         if not isinstance(question, str) or len(question) > 1500:
@@ -79,7 +79,7 @@ class LocalMedia:
         prompt = self.processor.apply_chat_template(turns, add_generation_prompt=True, tokenize=False)
         inputs = self.processor(text=prompt, images=[image], return_tensors="pt")
         with torch.inference_mode():
-            output = self.model.generate(**inputs, max_new_tokens=192, do_sample=False)
+            output = self.model.generate(**inputs, max_new_tokens=limit, do_sample=False)
         result = self.processor.batch_decode(output[:, inputs["input_ids"].shape[1]:],
                                               skip_special_tokens=True)[0].strip()
         if not result:
