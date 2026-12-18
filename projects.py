@@ -17,6 +17,8 @@ class Project:
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise ValueError("Use a lowercase project name of up to 48 letters, digits, hyphens or underscores")
         self.name = name
+        # Resolve both sides, or a link (on macOS /var -> /private/var) hides an overlap.
+        workspace = Path(workspace).expanduser().resolve() if workspace else None
         root = Path(storage).expanduser().resolve() / "projects"
         self.storage = root / name
         if root.is_symlink() or self.storage.is_symlink():
