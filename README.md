@@ -69,7 +69,13 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | mcp_server.py | Model Context Protocol server for Claude and other agents |
 | knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
+| agents.py | Shared agent loop, local and remote brains, permission policy, audit log and CLI |
+| coding.py | Coding engine: workspace-locked read, search, edit, test and repair |
+| computer.py | Computer control through accessibility text, mouse and keyboard with approvals |
+| team.py | Multi-agent collaboration: planner, coder, tester, reviewer and researcher |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
+
+See [agents](AUTOMATION.md) for the coding engine, computer control and multi-agent teams.
 
 See [integrations](INTEGRATIONS.md) for OpenAI-compatible function calling, embeddings and the MCP server for Claude and other agents.
 
