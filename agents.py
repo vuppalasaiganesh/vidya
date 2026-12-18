@@ -393,7 +393,7 @@ def main():
         from team import Team
         ws = Workspace(args.workspace)
         test_cmd = ws.detect_test_command() if args.test == "auto" else args.test
-        out = Team(brain, ws, policy).solve(args.task, test=test_cmd, emit=printer)
+        out = Team(brain, ws, policy).solve(args.task, test=test_cmd, steps=args.steps, emit=printer)
         print("\n" + (out["diff"] or "(no file changes)"))
     else:
         from computer import Computer, backend

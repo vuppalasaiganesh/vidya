@@ -16,7 +16,6 @@ cover the whole team. Roles can use separate brains via `brains={"reviewer": ...
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
-import re
 import threading
 
 from agents import run
@@ -41,17 +40,13 @@ VERDICT = ('Review the work against the goal. Reply with JSON only: {"approve": 
 
 
 def first_json(text, opener):
-    closer = "]" if opener == "[" else "}"
+    decoder = json.JSONDecoder()
     start = text.find(opener)
     while start >= 0:
-        depth = 0
-        for i in range(start, len(text)):
-            depth += {opener: 1, closer: -1}.get(text[i], 0)
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except ValueError:
-                    break
+        try:
+            return decoder.raw_decode(text, start)[0]
+        except (ValueError, RecursionError):
+            pass
         start = text.find(opener, start + 1)
     return None
 
@@ -69,7 +64,7 @@ def parse_plan(text, goal, test=None):
             after = row.get("after") if isinstance(row.get("after"), list) else []
             tasks.append(dict(id=ident, role=row["role"], task=row["task"].strip()[:1000], after=after))
     for task in tasks:
-        task["after"] = [a for a in task["after"] if a in ids and a != task["id"]]
+        task["after"] = [a for a in task["after"] if type(a) is int and a in ids and a != task["id"]]
     if not any(t["role"] == "coder" for t in tasks):
         tasks.append(dict(id=max(ids, default=0) + 1, role="coder", task=goal, after=sorted(ids)))
     if test and not any(t["role"] == "tester" for t in tasks):
@@ -95,11 +90,32 @@ def waves(tasks):
 def parse_verdict(text):
     obj = first_json(text or "", "{")
     if isinstance(obj, dict) and isinstance(obj.get("approve"), bool):
-        issues = [str(i)[:400] for i in obj.get("issues", []) if str(i).strip()][:8]
-        return obj["approve"] and not issues, issues
-    lowered = (text or "").lower()
-    approved = "approve" in lowered and not re.search(r"\b(not|don't|do not|cannot)\s+approve", lowered)
-    return approved, ([] if approved else [(text or "No clear verdict.").strip()[:400]])
+        raw = obj.get("issues", [])
+        if isinstance(raw, list):
+            issues = [str(i)[:400] for i in raw if str(i).strip()][:8]
+            if obj["approve"] and not issues:
+                return True, []
+            return False, issues or ["Reviewer declined without actionable details."]
+    return False, ["No explicit structured approval received."]
+
+
+def batches(wave, brain_for):
+    """Allow concurrency only for independent readers using separate brains."""
+    readers, busy = [], set()
+    for task in wave:
+        role = task["role"]
+        key = id(brain_for(role))
+        writer = role in ("coder", "tester")
+        if readers and (writer or key in busy):
+            yield readers
+            readers, busy = [], set()
+        if writer:
+            yield [task]
+        else:
+            readers.append(task)
+            busy.add(key)
+    if readers:
+        yield readers
 
 
 class Team:
@@ -135,8 +151,11 @@ class Team:
         tasks = parse_plan(raw["answer"], goal, test)
         emit(dict(type="plan", text=json.dumps(tasks, ensure_ascii=False)))
         board = {}
+        checks = []
 
         def work(task):
+            if event.is_set():
+                return 0
             notes = "\n".join(f"- {board[a]['role']} #{a}: {board[a]['result'][:1500]}" for a in task["after"] if a in board)
             prompt = (f"Team goal: {goal}\nYour task (#{task['id']}): {task['task']}"
                       + (f"\nNotes from earlier tasks:\n{notes}" if notes else ""))
@@ -144,39 +163,60 @@ class Team:
             out = self.agent(task["role"], prompt, event, emit, steps)
             result = out["answer"] or f"(stopped: {out['stopped']})"
             with self.lock:
-                board[task["id"]] = dict(role=task["role"], task=task["task"], result=result)
+                board[task["id"]] = dict(role=task["role"], task=task["task"], result=result,
+                                        status=out["stopped"], after=task["after"])
             return out["steps"]
 
         for wave in waves(tasks):
             if event.is_set():
                 break
-            distinct = len({id(self.brain_for(t["role"])) for t in wave})
-            if self.parallel and len(wave) > 1 and distinct > 1:
-                with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
-                    total += sum(pool.map(work, wave))
-            else:
-                for task in wave:
-                    total += work(task)
+            for group in batches(wave, self.brain_for):
+                if event.is_set():
+                    break
+                if self.parallel and len(group) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(group))) as pool:
+                        total += sum(pool.map(work, group))
+                else:
+                    for task in group:
+                        total += work(task)
 
         approved, issues = False, []
         for round_no in range(1, rounds + 1):
             if event.is_set():
                 break
-            check = self.ws.run_command(test) if test and self.permit_test(test) else ""
+            check = ""
+            verified = not test
+            if test:
+                if self.permit_test(test) and not event.is_set():
+                    try:
+                        check = self.ws.run_command(test)
+                    except (ValueError, OSError) as exc:
+                        check = f"Cannot run check: {exc}"
+                else:
+                    check = "Check was not authorized or was cancelled."
+                verified = check.splitlines()[:1] == ["exit code 0"]
+                checks.append(dict(round=round_no, passed=verified, status=check.splitlines()[0][:200] if check else "No result"))
+                emit(dict(type="check", text=checks[-1]["status"], round=round_no))
             evidence = (f"Goal: {goal}\nDiff:\n{self.ws.diff()[-6000:] or '(no changes)'}"
                         + (f"\nTest output:\n{check[-2000:]}" if check else ""))
             review = self.agent("reviewer", VERDICT + "\n" + evidence, event, emit, steps)
             total += review["steps"]
             approved, issues = parse_verdict(review["answer"])
+            if not verified:
+                approved = False
+                issues.append("Required check did not pass: " + check[:600])
+            if review["stopped"] != "answered" or event.is_set():
+                approved = False
+                issues.append("Review was interrupted.")
             emit(dict(type="review", text=("approved" if approved else "changes requested: " + "; ".join(issues)),
                       round=round_no))
-            if approved or round_no == rounds:
+            if approved or round_no == rounds or event.is_set() or (test and not check.startswith("exit code ")):
                 break
             fix = dict(id=max(board, default=0) + 1, role="coder", after=[],
                        task="Fix these review issues:\n" + "\n".join(f"- {i}" for i in issues))
             total += work(fix)
 
-        summary_input = json.dumps(dict(goal=goal, approved=approved, issues=issues,
+        summary_input = json.dumps(dict(goal=goal, approved=approved, issues=issues, checks=checks,
                                         board=[dict(id=k, **v) for k, v in sorted(board.items())]),
                                    ensure_ascii=False)[-8000:]
         final = run(self.brain_for("planner"), "Write a short report for the user: what the team did, "
@@ -184,7 +224,7 @@ class Team:
                     summary_input, [], self.policy, event, 2, emit)
         total += final["steps"]
         stopped = "cancelled" if event.is_set() else ("approved" if approved else "review_open")
-        return dict(answer=final["answer"], plan=tasks, board=board, approved=approved, issues=issues,
+        return dict(answer=final["answer"], plan=tasks, board=board, checks=checks, approved=approved, issues=issues,
                     diff=self.ws.diff(), steps=total, stopped=stopped)
 
     def permit_test(self, test):

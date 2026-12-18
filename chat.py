@@ -162,6 +162,7 @@ class Handler(BaseHTTPRequestHandler):
         assets = {"/": ("chat.html", "text/html"), "/chat.css": ("chat.css", "text/css"),
                   "/chat.js": ("chat.js", "text/javascript"),
                   "/media.js": ("media.js", "text/javascript"),
+                  "/tasks.js": ("tasks.js", "text/javascript"),
                   "/extras.js": ("extras.js", "text/javascript")}
         if self.path in assets:
             file, mime = assets[self.path]
@@ -270,9 +271,15 @@ class Handler(BaseHTTPRequestHandler):
             ident = "approve-" + uuid.uuid4().hex[:16]
             ticket = self.server.approvals[ident] = dict(event=threading.Event(), allow=False)
             emit(dict(type="approval", id=ident, tool=name, args=args, risk=risk))
-            ticket["event"].wait(300)
-            del self.server.approvals[ident]
-            return ticket["allow"] and not event.is_set()
+            try:
+                for _ in range(1200):
+                    if event.is_set():
+                        return False
+                    if ticket["event"].wait(0.25):
+                        return ticket["allow"] and not event.is_set()
+                return False
+            finally:
+                self.server.approvals.pop(ident, None)
         try:
             self.headers_for(200, "application/x-ndjson")
             emit(dict(type="start", mode=mode))
@@ -296,7 +303,8 @@ class Handler(BaseHTTPRequestHandler):
                     from team import Team
                     out = Team(brain, ws, policy).solve(task, test, steps=steps, event=event, emit=emit)
             emit(dict(type="done", stopped=out["stopped"], steps=out["steps"], answer=out["answer"],
-                      diff=out.get("diff", "")))
+                      diff=out.get("diff", ""), checks=out.get("checks", []),
+                      check=out.get("check"), issues=out.get("issues", [])))
         except (BrokenPipeError, ConnectionResetError):
             event.set()
         except Exception as exc:
@@ -371,8 +379,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/agents/run":
                 return self.agent_run(body)
             if self.path == "/agents/approve":
-                ticket = self.server.approvals.get(body.get("id"))
-                if ticket is None or type(body.get("allow")) is not bool:
+                if type(body.get("allow")) is not bool:
+                    return self.error("Expected a boolean approval.")
+                ticket = self.server.approvals.pop(body.get("id"), None)
+                if ticket is None:
                     return self.error("Send a pending approval id and allow true|false.", 404)
                 ticket["allow"] = body["allow"]
                 ticket["event"].set()

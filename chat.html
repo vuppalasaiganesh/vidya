@@ -8,12 +8,14 @@
 <script src="/chat.js" defer></script>
 <script src="/media.js" defer></script>
 <script src="/extras.js" defer></script>
+<script src="/tasks.js" defer></script>
 </head>
 <body>
 <header>
 <div class="brand"><span>✳</span> Vidya</div>
 <div id="model">Connecting…</div>
 <button id="library">Library</button>
+<button id="tasks">Tasks</button>
 <button id="past">History</button>
 <button id="clear">＋ New chat</button>
 </header>
@@ -59,6 +61,25 @@
 <label>Corrected answer<textarea id="correctAnswer" rows="6" maxlength="16000"></textarea></label>
 <button id="approve">Approve for training</button>
 <p id="feedbackStatus" role="status"></p>
+</dialog>
+<dialog id="taskPanel" aria-labelledby="taskTitle">
+<div class="actions"><h2 id="taskTitle">Vidya tasks</h2><button id="taskClose">Close</button></div>
+<label>Mode <select id="taskMode">
+<option value="inspect">Inspect code · read only</option>
+<option value="code">Edit code</option>
+<option value="team">Software team</option>
+<option value="computer">Control an app</option>
+</select></label>
+<p id="taskHelp"></p>
+<textarea id="taskGoal" maxlength="4000" rows="3" placeholder="Describe the task" aria-label="Task"></textarea>
+<label id="taskCheckLabel" hidden>Check command <input id="taskCheck" placeholder="Optional test command"></label>
+<div class="actions"><button id="taskStart">Start task</button><button id="taskStop" disabled>Stop</button></div>
+<p id="taskState" role="status"></p>
+<section id="requestBox" hidden>
+<strong>Review this action</strong><pre id="requestText"></pre>
+<button id="rejectAction">Deny</button><button id="acceptAction">Approve once</button>
+</section>
+<pre id="taskEvents" tabindex="0" aria-label="Task activity"></pre>
 </dialog>
 <main>
 <section id="intro">

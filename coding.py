@@ -372,6 +372,10 @@ class Workspace:
                                            "a/" + key if before is not None else "/dev/null", "b/" + key)
         return "".join(chunks)
 
+    def change_impact(self, path, depth=3):
+        from impact import analyze
+        return analyze(self, path, depth)
+
     def show_changes(self):
         return self.diff() or "No changes yet."
 
@@ -407,6 +411,9 @@ class Workspace:
             Tool("find_symbol", "Find where a function, class or variable is defined and used across the project.",
                  schema(["name"], name=("string", "Symbol name"), path=("string", "Optional folder")),
                  self.find_symbol),
+            Tool("change_impact", "Trace likely importers and related tests for Python or JS/TS before editing.",
+                 schema(["path"], path=("string", "Source file"), depth=("integer", "Import hops, 1-5")),
+                 self.change_impact),
             Tool("show_changes", "Show a unified diff of every change made so far.", schema(), self.show_changes),
         ]
         if write:
@@ -431,7 +438,7 @@ class Workspace:
 
 CODER = """You are Vidya's coding engine working in the project at {root}.
 Work like a careful senior engineer:
-1. Explore first: list_files, search and outline to find the relevant code; read_file before editing.
+1. Explore first: list_files, search and outline to find the relevant code; read_file before editing. Use change_impact to find affected callers and tests.
 2. Make the smallest correct change with edit_file; match the surrounding style.
 3. Verify: run the project's tests or a quick check with run_command, then fix what fails.
 4. Finish with a short summary of what changed and how you verified it. Do not claim tests pass unless you ran them.
@@ -489,8 +496,8 @@ class CodingAgent:
         goal = task + (f"\nCheck your work with: {test}" if test else "")
         out = run(self.brain, system, goal, tools, self.policy, event, steps, emit, plan=plan)
         total, check = out["steps"], None
-        for _ in range(repairs if test and execute else 0):
-            if out["stopped"] != "answered":
+        for attempt in range(max(0, repairs)+1 if test and execute else 0):
+            if out["stopped"] != "answered" or (event and event.is_set()):
                 break
             command = next(t for t in tools if t.name == "run_command")
             ok, reason = self.policy.permit(command, dict(command=test))
@@ -500,7 +507,7 @@ class CodingAgent:
             check = self.ws.run_command(test)
             if emit:
                 emit(dict(type="result", step=total, tool="run_command", text=check[:1000]))
-            if check.startswith("exit code 0"):
+            if check.splitlines()[:1] == ["exit code 0"] or attempt >= repairs:
                 break
             history = out["messages"][1:] + [dict(role="assistant", content=out["answer"] or "Done.")]
             focus = traceback_context(self.ws, check)

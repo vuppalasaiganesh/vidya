@@ -55,3 +55,10 @@ dialog button{font-size:14px;margin-right:4px}#notice{color:var(--ink)}
 #artPreview{width:100%;border-radius:14px;margin-bottom:12px}
 #correction label{display:block}#correction textarea{font:15px system-ui}
 #downloadArt,article details a{color:var(--ink);overflow-wrap:anywhere}
+#taskPanel{width:min(94vw,740px)}
+#taskPanel pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:30vh;overflow:auto;font-size:13px}
+#taskPanel select{font:inherit;color:var(--ink);background:white;border:1px solid var(--line);padding:8px;border-radius:8px}
+#requestBox{background:#fff3db;padding:14px;border-radius:12px}
+#taskCheckLabel[hidden]{display:none}#taskCheckLabel{margin-bottom:14px}
+#taskStart{background:var(--ink);color:white}#taskStop{color:#962818}
+@media(max-width:450px){header .brand{font-size:19px}header button,#clear{font-size:12px;padding:6px}}

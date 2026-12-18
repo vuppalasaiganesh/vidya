@@ -268,6 +268,7 @@ class Controls:
         self.device, self.describe, self.pause = device, describe, pause
         self.apps = {a.strip().lower() for a in apps if a.strip()}
         self.last = []
+        self.observed = None
         self.halt = threading.Event()
 
     def stop_corner(self):
@@ -277,8 +278,12 @@ class Controls:
             raise PermissionError("Emergency stop: the pointer is in the top-left corner.")
 
     def guard(self, app=None):
+        if self.halt.is_set():
+            raise PermissionError("Control session stopped.")
         self.stop_corner()
         app = (app or self.device.front_app() or "").strip().lower()
+        if not app:
+            raise PermissionError("Cannot identify the active app.")
         if app in BLOCKED:
             raise PermissionError(f"Vidya never controls {app}.")
         if self.apps and app not in self.apps:
@@ -287,9 +292,49 @@ class Controls:
     def settle(self):
         time.sleep(self.pause)
 
-    def observe(self):
+    @staticmethod
+    def identity(state):
+        return (state.get("app"), state.get("window"), tuple(state["screen"]))
+
+    def snapshot(self):
+        self.guard()
         state = self.device.snapshot()
-        self.last = state.get("elements", [])
+        self.guard(state.get("app"))
+        if not state.get("app") or self.device.front_app() != state["app"]:
+            raise PermissionError("Foreground app changed. Observe again.")
+        return state
+
+    def confirm_target(self, element=None):
+        state = self.snapshot()
+        if self.observed is None or self.identity(state) != self.observed:
+            raise PermissionError("Missing or changed window. Call observe again.")
+        if element is not None:
+            latest = state.get("elements", [])
+            if element > len(latest) or latest[element-1] != self.last[element-1]:
+                raise PermissionError("Control moved or changed. Call observe again.")
+        return state
+
+    def wait_for_control(self, label, seconds=4):
+        """Wait for an exact accessibility label before continuing."""
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("Provide a visible label.")
+        deadline = time.monotonic() + min(10, max(0, float(seconds)))
+        while True:
+            state = self.snapshot()
+            if any((el.get("label") or "").casefold() == label.strip().casefold()
+                   for el in state.get("elements", [])):
+                return self.describe_state(state)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "Control not found. Observe before continuing."
+            self.halt.wait(min(.25, left))
+
+    def observe(self):
+        return self.describe_state(self.snapshot())
+
+    def describe_state(self, state):
+        self.observed = self.identity(state)
+        self.last = [dict(el) for el in state.get("elements", [])]
         rows = [f"Screen {state['screen'][0]}x{state['screen'][1]}. Front app: {state.get('app')}; "
                 f"window: {state.get('window') or '(none)'}."]
         for i, el in enumerate(self.last, 1):
@@ -303,6 +348,7 @@ class Controls:
     def look(self, question):
         if self.describe is None:
             return "No vision model is loaded; rely on observe."
+        self.guard()
         return self.describe(self.device.screenshot(), question)
 
     def click(self, x=None, y=None, element=None, button="left", double=False):
@@ -314,27 +360,31 @@ class Controls:
             raise ValueError("Give an element number from observe, or x and y.")
         if button not in ("left", "right"):
             raise ValueError("button is left or right.")
-        self.guard()
+        state = self.confirm_target(element)
+        width, height = state["screen"]
+        if not (0 <= int(x) < width and 0 <= int(y) < height):
+            raise ValueError("Click is outside the observed display.")
         self.device.click(int(x), int(y), button, bool(double))
+        self.last = []
         self.settle()
         return f"Clicked ({x},{y}). Call observe to see the result."
 
     def type_text(self, text):
         if not 0 < len(text) <= 2000:
             raise ValueError("Type 1-2000 characters at a time.")
-        self.guard()
+        self.confirm_target()
         self.device.type_text(text)
         self.settle()
         return f"Typed {len(text)} characters."
 
     def press_keys(self, keys):
-        self.guard()
+        self.confirm_target()
         self.device.keys(keys)
         self.settle()
         return f"Pressed {keys}."
 
     def scroll(self, direction="down", amount=5):
-        self.guard()
+        self.confirm_target()
         amount = max(1, min(int(amount), 30))
         dx, dy = {"up": (0, amount), "down": (0, -amount), "left": (amount, 0), "right": (-amount, 0)}[direction]
         self.device.scroll(dx, dy)
@@ -344,6 +394,7 @@ class Controls:
     def open_app(self, name):
         self.guard(name)
         self.device.open_app(name)
+        self.observed, self.last = None, []
         time.sleep(max(self.pause, 1.5))
         return f"Opened {name}. Call observe."
 
@@ -370,6 +421,9 @@ class Controls:
                         amount=("integer", "Lines, 1-30")), self.scroll, "control"),
             Tool("open_app", "Open or switch to an application by name.",
                  schema(["name"], name=("string", "Application name")), self.open_app, "control"),
+            Tool("wait_for_control", "Wait for an exact visible label and return a fresh observation.",
+                 schema(["label"], label=("string", "Expected label"),
+                        seconds=("number", "Wait limit, up to 10 seconds")), self.wait_for_control),
             Tool("wait", "Wait up to 10 seconds for something to load.",
                  schema(seconds=("number", "Seconds")), self.wait),
         ]
@@ -390,6 +444,7 @@ class Computer:
         self.controls = Controls(device, apps, describe)
 
     def solve(self, task, steps=30, event=None, emit=None):
+        self.controls.observed, self.controls.last = None, []
         self.controls.halt = event = event or threading.Event()
         apps = self.controls.apps
         system = OPERATOR.format(apps=f"\nYou may only use these apps: {', '.join(sorted(apps))}." if apps else "")

@@ -15,6 +15,43 @@ These need an instruction-tuned model that has learned the tool format. The
 TinyStories pilot has not, so expect useful behaviour from a model fine-tuned
 on tool-use dialogues (see "Training for agents" below).
 
+## Tasks in local chat
+
+Start the local chat server with --workspace for coding and teams. Desktop
+control additionally requires --computer. Set --allow-app for each intended
+target. Run only on a trusted computer with a tool-trained model.
+
+Open **Tasks** in the chat header. The default Inspect code mode exposes
+only read tools. Edit code and Software team accept an optional check
+command. The panel asks before writes, commands and desktop input. Review
+the entire request, including its arguments. Stop requests cancellation at
+the next safe point and interrupts approval waits. It cannot undo an edit
+or terminate a command already running. The panel shows activity and the
+final diff, independently of conversation history.
+
+- **Coding.** Ask which tests might be affected by a change. The
+  change_impact tool follows static Python imports and relative JavaScript
+  and TypeScript imports for up to five hops. It reports possible callers,
+  test files and scan limits. Dynamic imports and custom aliases can be
+  missed. A requested check runs after the final repair as well.
+- **Computer.** Switch to the intended app during the five-second countdown
+  at start and after approving input. The operator checks the foreground
+  app, window title and display size against its observation. Numbered
+  clicks also require matching element data. The wait_for_control tool
+  waits up to ten seconds for an exact accessibility label. These checks
+  depend on OS metadata and cannot guarantee keyboard focus or detect
+  every window change. A screenshot can include other visible windows.
+- **Team.** Readers using distinct model instances can work in parallel.
+  Coding and testing tasks run individually so workspace writes within a
+  team do not race. The result records task dependencies, completion states
+  and check outcomes. Approval requires an explicit structured verdict
+  and a successful required check if one was specified. A failed or denied
+  check leaves review open.
+
+For later validation use python -m unittest test_task_controls test_agents,
+then a disposable workspace and the dry-run desktop backend before enabling
+real input. These additions have not been tested on the target machine.
+
 ## Safety model
 
 * **Risk levels.** Every tool is `read`, `write` (edit files), `exec` (run a
@@ -123,7 +160,7 @@ team = Team(LocalBrain(engine), Workspace("~/projects/app"), Policy(ask=my_appro
 result = team.solve("Add input validation to the signup form", test="npm test")
 ```
 
-Ready tasks that use different brains run in parallel.
+Independent read-only tasks using different brains can run in parallel.
 
 ## Training for agents
 
