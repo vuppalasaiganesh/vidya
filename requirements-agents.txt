@@ -1,0 +1,3 @@
+# Optional: computer control (computer.py). The coding engine and teams need nothing extra.
+pyobjc-framework-Quartz>=11; sys_platform == "darwin"
+pyautogui>=0.9.54; sys_platform != "darwin"

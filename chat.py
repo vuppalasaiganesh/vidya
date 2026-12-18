@@ -213,6 +213,74 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(dict(object="list", data=data, model=engine.name,
                                usage=dict(prompt_tokens=used, total_tokens=used)))
 
+    def agent_run(self, body):
+        """Stream one agent run as NDJSON events. Writes, commands and screen control wait
+        for POST /agents/approve unless the request lists them in auto (control never)."""
+        from agents import LocalBrain, Policy
+        mode, task = body.get("mode"), body.get("task")
+        auto, steps = body.get("auto", []), body.get("steps", 24)
+        test, read_only = body.get("test"), body.get("read_only", False)
+        if (type(read_only) is not bool or mode not in ("code", "team", "computer") or not isinstance(task, str)
+                or not 0 < len(task.strip()) <= 4000 or not isinstance(auto, list)
+                or set(auto) - {"write", "exec"} or type(steps) is not int or not 1 <= steps <= 60
+                or (test is not None and not isinstance(test, str))):
+            return self.error("Send mode code|team|computer, task (1-4000 chars), optional test, "
+                              "steps 1-60 and auto drawn from write, exec.")
+        if mode in ("code", "team") and self.server.workspace is None:
+            return self.error("Start chat.py with --workspace PROJECT to enable coding agents.", 403)
+        if mode == "computer" and not self.server.computer:
+            return self.error("Start chat.py with --computer to enable computer control.", 403)
+        if not self.server.lock.acquire(blocking=False):
+            return self.error("Another response is in progress.", 429)
+        rid = "agent-" + uuid.uuid4().hex
+        event = self.server.active[rid] = threading.Event()
+        out_lock = threading.Lock()
+        def emit(item):
+            with out_lock:
+                self.wfile.write((json.dumps(dict(item, run=rid), ensure_ascii=False, default=str) + "\n").encode())
+                self.wfile.flush()
+        def ask(name, args, risk):
+            ident = "approve-" + uuid.uuid4().hex[:16]
+            ticket = self.server.approvals[ident] = dict(event=threading.Event(), allow=False)
+            emit(dict(type="approval", id=ident, tool=name, args=args, risk=risk))
+            ticket["event"].wait(300)
+            del self.server.approvals[ident]
+            return ticket["allow"] and not event.is_set()
+        try:
+            self.headers_for(200, "application/x-ndjson")
+            emit(dict(type="start", mode=mode))
+            brain = LocalBrain(self.server.engine)
+            policy = Policy(allow=("read", *auto), ask=ask, log=self.server.audit)
+            if read_only and mode != "code":
+                raise ValueError("read_only applies to mode code.")
+            if mode == "computer":
+                from computer import Computer, backend
+                describe = ((lambda png, q: self.server.media.describe(png, q)["text"])
+                            if self.server.media.vision else None)
+                out = Computer(brain, backend(), policy, self.server.computer_apps, describe).solve(
+                    task, steps, event, emit)
+            else:
+                from coding import CodingAgent, Workspace
+                ws = Workspace(self.server.workspace)
+                if mode == "code":
+                    out = CodingAgent(brain, ws, policy).solve(task, None if read_only else test, steps,
+                        event=event, emit=emit, write=not read_only, execute=not read_only)
+                else:
+                    from team import Team
+                    out = Team(brain, ws, policy).solve(task, test, steps=steps, event=event, emit=emit)
+            emit(dict(type="done", stopped=out["stopped"], steps=out["steps"], answer=out["answer"],
+                      diff=out.get("diff", "")))
+        except (BrokenPipeError, ConnectionResetError):
+            event.set()
+        except Exception as exc:
+            try:
+                emit(dict(type="error", text=f"{type(exc).__name__}: {exc}"))
+            except OSError:
+                pass
+        finally:
+            del self.server.active[rid]
+            self.server.lock.release()
+
     def do_POST(self):
         if not self.local():
             return
@@ -272,6 +340,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.embeddings(body)
             if self.path == "/library/delete":
                 self.server.library.delete(body.get("id"))
+                return self.reply({})
+            if self.path == "/agents/run":
+                return self.agent_run(body)
+            if self.path == "/agents/approve":
+                ticket = self.server.approvals.get(body.get("id"))
+                if ticket is None or type(body.get("allow")) is not bool:
+                    return self.error("Send a pending approval id and allow true|false.", 404)
+                ticket["allow"] = body["allow"]
+                ticket["event"].set()
                 return self.reply({})
             if self.path == "/cancel":
                 if isinstance(body, dict) and body.get("id") in self.server.active:
@@ -388,6 +465,9 @@ if __name__ == "__main__":
     p.add_argument("--vision-model", type=Path, help="Local SmolVLM instruction model folder")
     p.add_argument("--art-model", type=Path, help="Local Stable Diffusion 1.x folder")
     p.add_argument("--web", action="store_true", help="Enable explicit online search commands")
+    p.add_argument("--workspace", type=Path, help="Project folder coding and team agents may edit")
+    p.add_argument("--computer", action="store_true", help="Enable computer control (every action asks)")
+    p.add_argument("--allow-app", action="append", default=[], help="App computer control may use")
     args = p.parse_args()
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
@@ -399,5 +479,9 @@ if __name__ == "__main__":
         server.library = Library(args.storage, engine if args.semantic else None)
         server.library.reindex()
         server.engine, server.lock, server.active = engine, threading.Lock(), {}
+        server.workspace = args.workspace.expanduser().resolve() if args.workspace else None
+        server.computer, server.computer_apps = args.computer, args.allow_app
+        server.approvals = {}
+        server.audit = args.storage / "agent-audit.jsonl"
         print(f"Vidya chat at http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()

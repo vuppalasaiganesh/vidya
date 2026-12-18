@@ -40,6 +40,13 @@ TOOLS = [
     dict(name="vidya_list_library",
          description="List saved notes and imported documents in the local Vidya library.",
          inputSchema=dict(type="object", properties={}), annotations=READ_ONLY),
+    dict(name="vidya_code_explore",
+         description="Ask Vidya's coding engine about the project chat.py was started with "
+                     "(--workspace). It searches and reads files but cannot edit or run anything.",
+         inputSchema=dict(type="object", required=["question"], properties=dict(
+             question=dict(type="string", description="What to find out about the code"),
+             steps=dict(type="integer", minimum=1, maximum=30, description="Tool steps, default 12"))),
+         annotations=READ_ONLY),
     dict(name="vidya_status",
          description="Report the loaded Vidya model, precision, device and context length.",
          inputSchema=dict(type="object", properties={}), annotations=READ_ONLY),
@@ -68,6 +75,21 @@ class Bridge:
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Vidya is not reachable at {self.base}. Start chat.py first.") from exc
 
+    def stream(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                return [json.loads(line) for line in res if line.strip()]
+        except urllib.error.HTTPError as exc:
+            try:
+                message = json.loads(exc.read())["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                message = f"HTTP {exc.code}"
+            raise RuntimeError(message) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Vidya is not reachable at {self.base}. Start chat.py first.") from exc
+
     def model(self):
         if self._model is None:
             self._model = self.http("/v1/models")["data"][0]["id"]
@@ -76,6 +98,16 @@ class Bridge:
     def call(self, name, args):
         if name == "vidya_status":
             return json.dumps(self.http("/v1/models")["data"][0], indent=2)
+        if name == "vidya_code_explore":
+            events = self.stream("/agents/run", dict(mode="code", task=args["question"], read_only=True,
+                                                     steps=args.get("steps", 12)))
+            done = next((e for e in events if e.get("type") == "done"), None)
+            if done is None:
+                failure = next((e.get("text") for e in events if e.get("type") == "error"), "No answer.")
+                raise RuntimeError(failure)
+            used = [e["tool"] for e in events if e.get("type") == "call"]
+            return (done.get("answer") or f"Stopped: {done.get('stopped')}") + (
+                f"\n\n(Read with: {', '.join(used)})" if used else "")
         if name == "vidya_list_library":
             items = self.http("/library")["items"]
             return json.dumps(items, indent=2, ensure_ascii=False) if items else "The library is empty."

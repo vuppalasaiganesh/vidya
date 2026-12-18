@@ -225,7 +225,7 @@ class ServerChecks(unittest.TestCase):
         replies = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertEqual([r.get("id") for r in replies], [1, 2, 3, 4, 5, 6, None])
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(replies[1]["result"]["tools"]), 4)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 5)
         self.assertIn("Agenda", replies[2]["result"]["content"][0]["text"])
         answer = replies[3]["result"]
         self.assertFalse(answer["isError"])
