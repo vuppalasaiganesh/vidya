@@ -9,9 +9,16 @@ import random
 import numpy as np
 import torch
 
-from model import FULL, PILOT
+from model import FULL, PILOT, Mixture
+from dataclasses import asdict, replace
 
 CONFIGS = {"pilot": PILOT, "8b": FULL}
+for name, base, length in (("pilot", PILOT, 1024), ("8b", FULL, 16384)):
+    extended = replace(base, context=length, rope_theta=base.rope_theta*length/base.context)
+    CONFIGS[name+"-long"] = extended
+    for suffix, cfg in (("-moe", base), ("-moe-long", extended)):
+        CONFIGS[name+suffix] = Mixture(**dict(asdict(cfg), hidden=cfg.hidden//4))
+
 SPLITS = ("train", "validation", "test")
 
 

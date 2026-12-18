@@ -1,6 +1,6 @@
 # Vidya · from-scratch language model
 
-Development only. No training, benchmarks, or inference tests have run on this version.
+The [TinyStories pilot](recipes/README.md) has a recorded training run. The new experimental profiles and reinforcement trainer await testing.
 The previous Ollama integration remains in Git history only. This branch contains
 no pretrained weights, downloaded tokenizer, teacher model or hosted inference API.
 
@@ -42,6 +42,12 @@ copied from a proprietary model.
 | Activation checkpointing, FSDP2, BF16 | existing | Unchanged |
 
 Checkpoints and bundles from the earlier 2,048-token layout are not compatible.
+
+## Experimental training options
+
+See [expert routing, longer context and reward training](LEARNING.md).
+The original pilot and 8B settings remain the defaults. Use a separate
+output directory for each experimental run.
 
 ## Training and evaluation
 

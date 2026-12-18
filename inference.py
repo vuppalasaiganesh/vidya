@@ -15,7 +15,7 @@ from tokenizers import Tokenizer
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
 from dialogue import encode_turns, turns
-from model import Vidya, rope_tables, rotate
+from model import Vidya, rope_tables, rotate, route
 
 
 class Kernel:
@@ -157,8 +157,16 @@ class Engine:
                 rotate(q, cos, sin), keys[:, :end], values[:, :end],
                 attn_mask=mask, enable_gqa=True)
             x = x + w[p+"out.weight"](attn.transpose(0, 1).reshape(len(ids), c.width))
-            gate, up = w[p+"up.weight"](norm(x, p+"norm2.weight")).chunk(2, dim=-1)
-            x = x + w[p+"down.weight"](F.silu(gate)*up)
+            y = norm(x, p+"norm2.weight")
+            def project(prefix, inputs):
+                gate, up = w[prefix+"up.weight"](inputs).chunk(2, dim=-1)
+                return w[prefix+"down.weight"](F.silu(gate)*up)
+            if c.experts > 1:
+                delta, _ = route(y, w[p+"router.weight"](y), c.top_k,
+                                 lambda j, z: project(f"{p}experts.{j}.", z), False)
+                x = x + delta
+            else:
+                x = x + project(p, y)
             if features and i+1 == max(1, 3*c.layers//4):
                 return F.normalize(x.float(), dim=-1).sum(0)
         return w["tokens.weight"](norm(x[-1:], "norm.weight"))[0].float()

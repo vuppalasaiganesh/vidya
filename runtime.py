@@ -81,7 +81,7 @@ def session(args):
     try:
         rt = Runtime(device)
         data = Corpus(args.data, verify=args.verify)
-        if data.name == "8b" and (not args.allow_8b or world < 2):
+        if data.name.startswith("8b") and (not args.allow_8b or world < 2):
             raise ValueError("8B requires --allow-8b and a multi-GPU launch")
         if world > 1:
             identities = [None] * world

@@ -64,11 +64,11 @@ def train(args, rt, data):
             indices = [sample(offset+i, n, args.seed) for i in range(args.batch)]
             x, y = data.batch("train", indices, rt.device)
             with rt.precision():
-                logits = net(x)
+                logits, balance = net(x, return_aux=True)
                 flat = logits.flatten(0, 1)
                 loss = F.cross_entropy(flat, y.reshape(-1))
                 # z-loss keeps the softmax normalizer near 1 and prevents logit drift.
-                objective = loss + args.z_loss * flat.float().logsumexp(-1).square().mean()
+                objective = loss + 0.01*balance + args.z_loss * flat.float().logsumexp(-1).square().mean()
             (objective / args.accumulate).backward()
             value += loss.detach() / args.accumulate
             del logits, flat, loss, objective

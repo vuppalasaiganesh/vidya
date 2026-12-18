@@ -127,13 +127,14 @@ def run(args, rt, base):
         total = torch.zeros((), device=rt.device)
         for x, y in batches:
             with rt.precision():
-                scores = net(x).flatten(0, 1)
+                logits, balance = net(x, return_aux=True)
+                scores = logits.flatten(0, 1)
                 loss = F.cross_entropy(scores.float(), y.flatten(), ignore_index=-100,
                                        reduction="sum")
             # FSDP averages gradients across ranks. Weight by all supervised tokens.
-            (loss * (rt.world / targets)).backward()
+            (loss * (rt.world / targets) + 0.01*balance/args.accumulate).backward()
             total += loss.detach()
-            del scores, loss
+            del logits, scores, loss
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, foreach=False)
         if hasattr(norm, "full_tensor"):
             norm = norm.full_tensor()

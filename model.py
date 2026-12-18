@@ -18,11 +18,27 @@ class Config:
     rope_theta: float = 500000.0
     qk_norm: bool = True
 
+    # Dense checkpoints retain their original serialized dataclass fields.
+    experts = 1
+    top_k = 1
+
     def parameters(self):
         d = self.width
         kv = d * self.kv_heads // self.heads
         qk = 2 * (d // self.heads) if self.qk_norm else 0
-        return d * (self.vocab + 1 + self.layers * (2*d + 2*kv + 3*self.hidden + 2)) + self.layers * qk
+        router = self.experts if self.experts > 1 else 0
+        ffn = 3*self.hidden*self.experts + router
+        return d * (self.vocab + 1 + self.layers * (2*d + 2*kv + ffn + 2)) + self.layers*qk
+
+
+@dataclass(frozen=True)
+class Mixture(Config):
+    experts: int = 4
+    top_k: int = 2
+
+    def __post_init__(self):
+        if not 2 <= self.top_k <= self.experts or self.hidden % 64:
+            raise ValueError("Invalid expert configuration")
 
 
 FULL = Config()
@@ -50,6 +66,38 @@ def rotate(x, cos, sin):
     return torch.cat((a*cos - b*sin, b*cos + a*sin), -1)
 
 
+def route(inputs, logits, k, expert, training):
+    """Combine selected expert outputs without dropping tokens."""
+    x = inputs.reshape(-1, inputs.size(-1))
+    scores = logits.flatten(0, -2).float()
+    values, indices = scores.topk(k, dim=-1)
+    weights = values.softmax(-1).to(x.dtype)
+    result = torch.zeros_like(x)
+    for number in range(scores.size(-1)):
+        tokens, slots = (indices == number).nonzero(as_tuple=True)
+        # Preserve even empty branches during sharded backward.
+        if not training and tokens.numel() == 0:
+            continue
+        out = expert(number, x.index_select(0, tokens))
+        result = result.index_add(0, tokens, out.to(x.dtype) * weights[tokens, slots, None])
+    balance = None
+    if training:
+        load = F.one_hot(indices, scores.size(-1)).float().mean((0, 1))
+        balance = scores.size(-1) * (load * scores.softmax(-1).mean(0)).sum()
+    return result.view_as(inputs), balance
+
+
+class Expert(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.up = nn.Linear(c.width, 2*c.hidden, bias=False)
+        self.down = nn.Linear(c.hidden, c.width, bias=False)
+
+    def forward(self, x):
+        gate, value = self.up(x).chunk(2, -1)
+        return self.down(F.silu(gate)*value)
+
+
 class Block(nn.Module):
     def __init__(self, c):
         super().__init__()
@@ -60,8 +108,12 @@ class Block(nn.Module):
         self.norm2 = nn.RMSNorm(d, eps=1e-5)
         self.qkv = nn.Linear(d, d + 2*self.k, bias=False)
         self.out = nn.Linear(d, d, bias=False)
-        self.up = nn.Linear(d, 2*c.hidden, bias=False)
-        self.down = nn.Linear(c.hidden, d, bias=False)
+        if c.experts > 1:
+            self.router = nn.Linear(d, c.experts, bias=False)
+            self.experts = nn.ModuleList(Expert(c) for _ in range(c.experts))
+        else:
+            self.up = nn.Linear(d, 2*c.hidden, bias=False)
+            self.down = nn.Linear(c.hidden, d, bias=False)
         if c.qk_norm:
             # Per-head query/key RMSNorm keeps attention logits bounded at high learning rates.
             self.q_norm = nn.RMSNorm(d // c.heads, eps=1e-6)
@@ -79,6 +131,11 @@ class Block(nn.Module):
         # Grouped heads share K/V inside the kernel instead of copying them per query head.
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         x = x + self.out(attn.transpose(1, 2).reshape(b, t, d))
+        if c.experts > 1:
+            y = self.norm2(x)
+            update, aux = route(y, self.router(y), c.top_k,
+                                lambda i, z: self.experts[i](z), self.training)
+            return x + update, aux
         gate, value = self.up(self.norm2(x)).chunk(2, -1)
         return x + self.down(F.silu(gate) * value)
 
@@ -109,15 +166,24 @@ class Vidya(nn.Module):
     def reset_rope(self):
         self.cos, self.sin = rope_tables(self.c, self.tokens.weight.device)
 
-    def forward(self, ids):
+    def forward(self, ids, return_aux=False, last_only=False):
         t = ids.shape[1]
         if t > self.c.context:
             raise ValueError("Input exceeds context")
         x = self.tokens(ids)
+        penalties = []
         for block in self.blocks:
             args = (x, self.cos[:t], self.sin[:t])
             x = checkpoint(block, *args, use_reentrant=False) if self.training and self.recompute else block(*args)
-        return F.linear(self.norm(x), self.tokens.weight)
+            if self.c.experts > 1:
+                x, penalty = x
+                if penalty is not None:
+                    penalties.append(penalty)
+        logits = F.linear(self.norm(x[:, -1:] if last_only else x), self.tokens.weight)
+        if return_aux:
+            aux = torch.stack(penalties).mean() if penalties else logits.new_zeros(())
+            return logits, aux
+        return logits
 
 
 if __name__ == "__main__":
