@@ -136,7 +136,7 @@ def verify(answer, evidence=(), question=""):
         except ValueError:
             error = "Invalid calendar date"
         record("Calendar", match.group(), error)
-    seen = {}
+    seen, conflicted = {}, set()
     lines = re.split(r"(?<=[.!?])\s+|\n+", text)
     for line in lines:
         key = figure_key(line)
@@ -148,6 +148,7 @@ def verify(answer, evidence=(), question=""):
         values = facts.get(phrase, {})
         disagreements = sorted(i for v, ids in values.items() if v != value for i in ids)
         if disagreements:
+            conflicted.add(line)
             record("Source conflict", line, "Matching wording with different figures in " +
                    ", ".join(f"[{i}]" for i in disagreements[:5]))
     if sources:
@@ -156,7 +157,7 @@ def verify(answer, evidence=(), question=""):
                 truncated = True
                 break
             refs = {int(r) for r in CITE.findall(line) if len(r) <= 6} & sources.keys()
-            if not refs:
+            if not refs or line in conflicted:  # already flagged once as a source conflict
                 continue
             clean = normal(CITE.sub("", LINK.sub("", line)))
             values = numbers(clean)

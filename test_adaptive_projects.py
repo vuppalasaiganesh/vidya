@@ -95,6 +95,9 @@ class ProjectChecks(TestCase):
             self.assertNotEqual(a.storage, Project("one", root/"storage").storage)
             with self.assertRaises(ValueError):
                 Project("one", root/"storage", workspace=root)
+            (root/"alias").symlink_to(root)  # a link to a folder that holds the storage
+            with self.assertRaises(ValueError):
+                Project("one", root/"storage", workspace=root/"alias")
             payload = dict(action="create", name="notes.md", text="Notes")
             a.transfer(payload)
             self.assertEqual(a.transfer(dict(action="read", name="notes.md"))["text"], "Notes")
