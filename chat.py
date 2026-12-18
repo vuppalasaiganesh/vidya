@@ -16,7 +16,7 @@ from boost import ThinkFilter, split_thinking
 from dialogue import Holdback, check as check_schema, parse_calls, tool_specs
 from inference import Engine, prompt_ids
 from artwork import Artist
-from feedback import record
+from feedback import forget, record
 from documents import pdf_pages
 from knowledge import Library
 from local_media import LocalMedia
@@ -315,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     from team import Team
                     out = Team(brain, ws, policy).solve(task, test, steps=steps, event=event, emit=emit)
-            emit(dict(type="done", stopped=out["stopped"], steps=out["steps"], answer=out["answer"],
+            emit(dict(type="done", stats=out.get("stats"), stopped=out["stopped"], steps=out["steps"], answer=out["answer"],
                       diff=out.get("diff", ""), checks=out.get("checks", []),
                       check=out.get("check"), issues=out.get("issues", [])))
         except (BrokenPipeError, ConnectionResetError):
@@ -361,6 +361,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers_for(200, MIME[fmt], fmt)
                 self.wfile.write(data)
                 return
+            if self.path == "/feedback/forget":
+                return self.reply({"deleted": forget(self.server.library, body.get("prompt"))})
             if self.path == "/feedback":
                 if body.get("approved") is not True:
                     return self.error("Review and approve a corrected answer first.")

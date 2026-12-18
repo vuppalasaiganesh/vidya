@@ -62,8 +62,13 @@ class ChatChecks(unittest.TestCase):
                 expected = reference(torch.tensor([tokens]))[0]
                 cache = {}
                 for start, end in [(0, 3), (3, 5), (5, 6)]:
-                    actual = engine.forward(tokens[start:end], cache, start)
+                    actual = engine.forward(tokens[start:end], cache, start, capacity=len(tokens))
+                    self.assertEqual(cache[0].shape[2], len(tokens))
                     torch.testing.assert_close(actual, expected[end-1], atol=2e-5, rtol=2e-5)
+                cache = {}
+                self.assertIsNone(engine.forward(tokens[:4], cache, 0, project_logits=False))
+                final = engine.forward(tokens[4:], cache, 4)
+                torch.testing.assert_close(final, expected[-1], atol=2e-5, rtol=2e-5)
 
 
 if __name__ == "__main__":

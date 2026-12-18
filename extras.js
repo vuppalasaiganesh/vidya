@@ -38,12 +38,22 @@ function correctAnswer(prompt, answer) {
 }
 $('closeCorrection').onclick = () => $('correction').close();
 $('approve').onclick = async () => {
-  $('approve').disabled = true;
+  $('forgetCorrection').disabled = $('approve').disabled = true;
   try {
     await libraryRequest('/feedback', {prompt:$('correctPrompt').value,
       answer:$('correctAnswer').value, approved:true});
     $('correction').close();
-    $('status').textContent = 'Correction saved locally for later training.';
+    $('status').textContent = 'Correction saved locally. Enable Corrections to reuse it.';
   } catch (error) { $('feedbackStatus').textContent = error.message; }
-  finally { $('approve').disabled = false; }
+  finally { $('forgetCorrection').disabled = $('approve').disabled = false; }
+};
+
+$('forgetCorrection').onclick = async () => {
+  if (!confirm('Remove this saved correction? Previous exports and chat history will remain.')) return;
+  $('forgetCorrection').disabled = $('approve').disabled = true;
+  try {
+    const result = await libraryRequest('/feedback/forget', {prompt:$('correctPrompt').value});
+    $('feedbackStatus').textContent = result.deleted ? 'Correction deleted.' : 'No matching correction.';
+  } catch (error) { $('feedbackStatus').textContent = error.message; }
+  finally { $('forgetCorrection').disabled = $('approve').disabled = false; }
 };

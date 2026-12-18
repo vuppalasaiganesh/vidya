@@ -58,10 +58,11 @@
 </dialog>
 <dialog id="correction" aria-labelledby="correctTitle">
 <div class="actions"><h2 id="correctTitle">Teach Vidya</h2><button id="closeCorrection">Close</button></div>
-<p>Review a standalone question and its ideal answer. This saves a training example separately from chat history. Training happens later.</p>
+<p>Review a standalone question and its ideal answer. This saves a training example separately from chat history. Enable Corrections to reuse approved answers for matching questions. Training happens later.</p>
 <label>Question<textarea id="correctPrompt" rows="3" maxlength="16000"></textarea></label>
 <label>Corrected answer<textarea id="correctAnswer" rows="6" maxlength="16000"></textarea></label>
-<button id="approve">Approve for training</button>
+<button id="approve">Approve correction</button>
+<button id="forgetCorrection">Forget this question</button>
 <p id="feedbackStatus" role="status"></p>
 </dialog>
 <dialog id="taskPanel" aria-labelledby="taskTitle">
@@ -130,6 +131,7 @@
 <form>
 <div class="options">
 <label><input type="checkbox" id="persist" checked>Save chat</label>
+<label><input type="checkbox" id="corrections">Corrections</label>
 <label><input type="checkbox" id="memory" checked>Memory</label>
 <label><input type="checkbox" id="documents" checked>Documents</label>
 <label><input type="checkbox" id="tools">Auto tools</label>

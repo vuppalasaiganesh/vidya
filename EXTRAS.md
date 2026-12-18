@@ -64,6 +64,24 @@ pair in the private SQLite library even if Save chat is off. A normalized
 duplicate prompt replaces the previous correction. Deleting browser history
 does not remove training examples. The live model stays unchanged.
 
+Enable **Corrections** in chat to supply an approved answer as a labeled
+reference for a matching standalone question. Matching ignores case and
+whitespace. Explicit slash commands bypass corrections. The reference is
+omitted if the entire answer cannot fit. Check **Context supplied** to
+see what was included. A generated answer can still disagree with it.
+
+To replace a correction, approve a new answer for the same question.
+**Forget this question** deletes the pair from the active library.
+History, exported files and trained checkpoints are separate copies.
+After export, a prompt hash and split label remain to prevent reassignment.
+Keep private information out of corrections. The toggle is off by default.
+
+Starting with the first export under this version, additions and edits
+preserve each prompt's training or validation assignment. The initial split
+uses the previous sorted rule on the current data. Earlier exports cannot be
+reconstructed if the data has since changed. Use independent held-out tests
+with correction lookup disabled when judging a new checkpoint.
+
 Example pilot cycle, run later on a training host with the original prepared
 corpus, private library and an unquantized distributed training checkpoint.
 Set V to your private workspace. Adjust --storage if the library is elsewhere.

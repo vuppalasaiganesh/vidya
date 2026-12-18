@@ -326,13 +326,21 @@ def pdf_pages(payload):
     return pages
 
 
-def nearest(db, encoder, query, limit, kind="document"):
-    target = encoder.vector(query)
+def nearest(db, encoder, query, limit, kind="document", vectors_for_turn=None):
     rows = db.execute("""SELECT v.item AS id, v.part, v.embedding
                          FROM vectors v JOIN items i ON i.id=v.item
                          WHERE v.model=? AND i.kind=?""", (encoder.fingerprint, kind))
+    first = rows.fetchone()
+    if first is None:
+        return []
+    from itertools import chain
+    cache = {} if vectors_for_turn is None else vectors_for_turn
+    key = encoder.fingerprint, query
+    if key not in cache:
+        cache[key] = encoder.vector(query)
+    target = cache[key]
     scored = ((float(np.dot(target, np.frombuffer(row["embedding"], dtype="<f4"))),
-               row["id"], row["part"]) for row in rows)
+               row["id"], row["part"]) for row in chain((first,), rows))
     result = []
     for score, item, part in heapq.nlargest(limit, scored):
         row = db.execute("""SELECT i.id,i.kind,i.title,p.part,p.body AS text

@@ -73,7 +73,7 @@ def calculate(expression):
 
 
 def options(value):
-    keys = ("memory", "documents", "tools", "agent", "review", "ground")
+    keys = ("memory", "documents", "tools", "agent", "review", "ground", "corrections")
     if (not isinstance(value, dict) or set(value) - set(keys)
             or any(type(v) is not bool for v in value.values())):
         raise ValueError("Invalid local chat options.")
@@ -148,9 +148,15 @@ def enrich(engine, library, messages, opts, event, online=False, **template):
     direct = command in ("/calc", "/compute", "/time", "/search")
     if direct:
         return fit(engine, messages, rows, **template)
-    memories = library.recall(question) if opts["memory"] else []
+    if opts.get("corrections"):
+        from feedback import recall
+        correction = recall(library, question)
+        if correction:
+            rows.insert(0, correction)
+    vectors_for_turn = {}
+    memories = library.recall(question, vectors_for_turn=vectors_for_turn) if opts["memory"] else []
     if docs and not any(r["kind"] == "document" for r in rows):
-        docs_found = library.search(question, "document")
+        docs_found = library.search(question, "document", vectors_for_turn=vectors_for_turn)
         rows.extend(memories[:1] + docs_found[:1] + memories[1:] + docs_found[1:])
     else:
         rows.extend(memories)
@@ -192,7 +198,8 @@ def fit(engine, messages, rows, uncertain=False, **template):
         label = f"[{len(accepted)+1}] {row['title']}"
         if row["kind"] == "document":
             label += f" (page {row['page']}, part {row['part']})" if "page" in row else f" (part {row['part']})"
-        for size in (480, 240, 120, 60):
+        sizes = (len(row["text"]),) if row["kind"] == "correction" else (480, 240, 120, 60)
+        for size in sizes:
             if row["kind"] not in ("document", "web", "review") and len(row["text"]) > size:
                 break
             excerpt = row["text"][:size]

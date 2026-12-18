@@ -21,7 +21,7 @@ from typing import Callable
 import urllib.error
 import urllib.request
 
-from dialogue import parse_calls, tool_specs
+from dialogue import call_text, check, parse_calls, tool_specs
 
 
 def split_thinking(text):
@@ -219,6 +219,70 @@ def wrap_up(brain, messages, event, reason):
             return ""
 
 
+def validate_batch(calls, by_name):
+    """Reject a malformed batch before the first action can take effect."""
+    if not isinstance(calls, list) or len(calls) > 16:
+        raise ValueError("Use up to 16 tool calls.")
+    call_text(calls)
+    ids, changes, prepared = set(), set(), []
+    for call in calls:
+        ident = call["id"]
+        if not ident or ident in ids:
+            raise ValueError("Use unique nonempty call IDs.")
+        ids.add(ident)
+        fn = call["function"]
+        tool = by_name.get(fn["name"])
+        if tool is None:
+            raise ValueError("Choose an available tool.")
+        raw = fn.get("arguments", {})
+        args = json.loads(raw) if isinstance(raw, str) else raw
+        check(args, tool.parameters)
+        key = (tool.name, json.dumps(args, sort_keys=True, allow_nan=False))
+        if tool.risk not in ("read", "network"):
+            if key in changes:
+                raise ValueError("Duplicate action in the same batch.")
+            changes.add(key)
+        prepared.append((tool, args, key))
+    return prepared
+
+
+def stopped_now(event, policy):
+    return event.is_set() or (hasattr(policy, "halted") and policy.halted())
+
+
+def attempt(tool, args, policy, event, emit, step, stats):
+    """Re-authorize each attempt. Never automatically retry a mutation."""
+    for number in range(2):
+        if stopped_now(event, policy):
+            return "Not run: cancelled"
+        ok, reason = policy.permit(tool, args)
+        if not ok:
+            stats["denied"] += 1
+            emit(dict(type="denied", step=step, tool=tool.name, reason=reason))
+            return f"Not run: {reason}"
+        if stopped_now(event, policy):
+            return "Not run: cancelled"
+        stats["attempts"] += 1
+        try:
+            value = tool.run(**args)
+        except (TimeoutError, ConnectionError) as exc:
+            if number or tool.risk != "read":
+                return f"Error: {type(exc).__name__}. Check the outcome before proceeding."
+            stats["retries"] += 1
+            emit(dict(type="retry", step=step, tool=tool.name, text="Retrying a temporary read failure"))
+            if event.wait(.25):
+                return "Not run: retry cancelled"
+            continue
+        except Exception as exc:
+            return f"Error: {type(exc).__name__}: {exc}"
+        if tool.untrusted:
+            from safety import quarantine
+            if hasattr(policy, "note_untrusted"):
+                policy.note_untrusted(tool.name, str(value))
+            return quarantine(clip(value), tool.name)
+        return value
+
+
 def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, history=(), plan=False,
         summarize=True):
     """Drive one agent until it answers, runs out of steps, repeats itself or is cancelled.
@@ -238,7 +302,7 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
     if getattr(policy, "charter", None):
         system = policy.charter + "\n\n" + system
     steps_planned = []
-    if plan and tools and not event.is_set():
+    if plan and tools and not stopped_now(event, policy):
         try:
             from boost import make_plan
             steps_planned = make_plan(brain, goal, tools, event)
@@ -249,35 +313,46 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
             system += ("\n\nYour plan (follow it, and change it if what you find shows a better way):\n"
                        + "\n".join(f"{i}. {s}" for i, s in enumerate(steps_planned, 1)))
     messages = [dict(role="system", content=system), *history, dict(role="user", content=goal)]
-    seen = {}
+    seen, submitted = {}, set()
+    stats = dict(attempts=0, retries=0, denied=0, failed=0, invalid_batches=0, duplicates=0)
 
     def finish(answer, step, stopped):
-        if summarize and not answer and stopped in ("step_limit", "repeating") and not event.is_set():
+        if summarize and not answer and stopped in ("step_limit", "repeating") and not stopped_now(event, policy):
             answer = wrap_up(brain, messages, event, "stopped: " + stopped.replace("_", " "))
             if answer:
                 emit(dict(type="answer", step=step, text=redact(answer)))
         return dict(answer=redact(answer) if answer else answer, steps=step, stopped=stopped,
-                    messages=messages, plan=steps_planned)
+                    messages=messages, plan=steps_planned, stats=stats)
 
     for step in range(1, steps + 1):
-        if event.is_set():
-            return finish("", step - 1, "cancelled")
         while True:
+            if stopped_now(event, policy):
+                return finish("", step - 1, "cancelled")
             try:
                 content, calls, errors = brain.complete(messages, tools, event)
                 break
             except ContextFull:
                 if not compact(messages):
                     return finish("", step - 1, "context_full")
-        if event.is_set():
+        if stopped_now(event, policy):
             return finish("", step - 1, "cancelled")
+        try:
+            prepared = validate_batch(calls, by_name)
+        except (ValueError, TypeError, RecursionError) as exc:
+            errors = [str(exc)]
+        if not isinstance(content, str):
+            errors = ["Invalid message content"]
+        if errors or (not calls and not content.strip()):
+            stats["invalid_batches"] += 1
+            detail = clip("; ".join(map(str, errors)) if isinstance(errors, list) and errors else "Invalid or empty response", 500)
+            emit(dict(type="error", step=step, text=redact(detail)))
+            if step == steps:
+                return finish("", step, "invalid_response")
+            messages += [dict(role="assistant", content="(invalid response)"),
+                         dict(role="user", content="Your response was invalid. No tools ran. "
+                              + detail + ". Fix the call or answer.")]
+            continue
         if not calls:
-            if errors and step < steps:
-                emit(dict(type="error", step=step, text="; ".join(errors)[:500]))
-                messages += [dict(role="assistant", content=content or "(invalid tool call)"),
-                             dict(role="user", content="Your tool call was invalid: "
-                                  + "; ".join(errors)[:500] + ". Fix it or answer.")]
-                continue
             emit(dict(type="answer", step=step, text=redact(content)))
             return finish(content, step, "answered")
         if content:
@@ -285,40 +360,30 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
         messages.append(dict(role="assistant", content=content, tool_calls=calls))
         repeated = False
         for index, call in enumerate(calls):
-            name = call["function"]["name"]
-            raw = call["function"].get("arguments") or "{}"
-            try:
-                args = json.loads(raw) if isinstance(raw, str) else raw
-            except ValueError:
-                args = None
-            key = name + json.dumps(args, sort_keys=True)
+            if stopped_now(event, policy):
+                return finish("", step, "cancelled")
+            tool, args, key = prepared[index]
+            name = tool.name
             seen[key] = seen.get(key, 0) + 1
             repeated |= seen[key] >= 3
             emit(dict(type="call", step=step, tool=name, args=args))
-            tool = by_name.get(name)
-            if tool is None or not isinstance(args, dict):
-                result = f"Error: unknown tool {name} or arguments that are not a JSON object."
+            if repeated or key in submitted:
+                stats["duplicates"] += 1
+                result = ("Not run: repeat limit reached." if repeated else
+                          "Not run: repeated action. Check earlier results.")
             else:
-                ok, reason = policy.permit(tool, args)
-                if not ok:
-                    result = f"Not run: {reason}"
-                    emit(dict(type="denied", step=step, tool=name, reason=reason))
-                else:
-                    try:
-                        result = tool.run(**args)
-                    except TypeError as exc:
-                        result = f"Error: bad arguments for {name}: {exc}"
-                    except Exception as exc:  # a failing tool is an observation, not a crash
-                        result = f"Error: {type(exc).__name__}: {exc}"
-                    if tool.untrusted:
-                        from safety import quarantine
-                        if guarded:
-                            policy.note_untrusted(name, result)
-                        result = quarantine(clip(result), name)
+                before = stats["attempts"]
+                result = attempt(tool, args, policy, event, emit, step, stats)
+                if tool.risk in ("send", "cloud", "self") and stats["attempts"] > before:
+                    submitted.add(key)
+                if stopped_now(event, policy):
+                    return finish("", step, "cancelled")
             if guarded:
-                result = redact(result)
+                result = redact(str(result))
             result = clip(result, RESULT_CHARS + 400)
             failed = FAILED.match(str(result))
+            if failed:
+                stats["failed"] += 1
             if str(result).startswith("Not run: Denied"):
                 result += "\n[note] This action was NOT run. Do not claim it succeeded; tell the user clearly that it was not run."
             elif failed:

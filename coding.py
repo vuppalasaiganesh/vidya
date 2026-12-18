@@ -9,6 +9,7 @@ CodingAgent.solve() runs explore → plan → edit → test. When a test command
 given it runs it after the agent answers and feeds failures back for repair.
 """
 import ast
+from collections import Counter
 import difflib
 import fnmatch
 import os
@@ -496,6 +497,7 @@ class CodingAgent:
         goal = task + (f"\nCheck your work with: {test}" if test else "")
         out = run(self.brain, system, goal, tools, self.policy, event, steps, emit, plan=plan)
         total, check = out["steps"], None
+        stats = Counter(out.get("stats", {}))
         for attempt in range(max(0, repairs)+1 if test and execute else 0):
             if out["stopped"] != "answered" or (event and event.is_set()):
                 break
@@ -503,6 +505,10 @@ class CodingAgent:
             ok, reason = self.policy.permit(command, dict(command=test))
             if not ok:
                 check = f"Not run: {reason}"
+                break
+            if (event and event.is_set()) or (hasattr(self.policy, "halted") and self.policy.halted()):
+                out["stopped"] = "cancelled"
+                check = "Not run: cancelled"
                 break
             check = self.ws.run_command(test)
             if emit:
@@ -515,5 +521,9 @@ class CodingAgent:
                       "Fix it. Check callers across files with find_symbol, or use undo if your edit broke unrelated tests.",
                       tools, self.policy, event, steps, emit, history=history)
             total += out["steps"]
-        return dict(answer=out["answer"], stopped=out["stopped"], steps=total,
+            stats.update(out.get("stats", {}))
+        status = out["stopped"]
+        if status == "answered" and check is not None and check.splitlines()[:1] != ["exit code 0"]:
+            status = "check_skipped" if check.startswith("Not run:") else "check_failed"
+        return dict(answer=out["answer"], stopped=status, steps=total, stats=dict(stats),
                     diff=self.ws.diff(), check=check)

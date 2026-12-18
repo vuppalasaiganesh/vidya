@@ -24,6 +24,10 @@ class Library:
         self.path.touch(mode=0o600, exist_ok=True)
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS corrections(
+                  key TEXT PRIMARY KEY, prompt TEXT NOT NULL, answer TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS assignments(
+                  key TEXT PRIMARY KEY, split TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS items(
                   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
                   title TEXT NOT NULL, body TEXT NOT NULL,
@@ -41,13 +45,19 @@ class Library:
     def reindex(self):
         if self.encoder is None:
             return
-        with self.connect() as db:
-            missing = db.execute("""SELECT p.item,p.part,p.body FROM passages p JOIN items i
-               ON i.id=p.item LEFT JOIN vectors v ON v.item=p.item AND v.part=p.part
-               WHERE v.model IS NULL OR v.model!=?""",
-               (self.encoder.fingerprint,)).fetchall()
-            for row in missing:
-                self.index(db, row["item"], row["part"], row["body"])
+        cursor = 0
+        while True:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                missing = db.execute("""SELECT p.rowid AS cursor,p.item,p.part,p.body
+                    FROM passages p LEFT JOIN vectors v ON v.item=p.item AND v.part=p.part
+                    WHERE p.rowid>? AND (v.model IS NULL OR v.model!=?)
+                    ORDER BY p.rowid LIMIT 32""", (cursor, self.encoder.fingerprint)).fetchall()
+                if not missing:
+                    return
+                for row in missing:
+                    self.index(db, row["item"], row["part"], row["body"])
+                cursor = missing[-1]["cursor"]
 
     def index(self, db, item, part, text):
         if self.encoder is not None:
@@ -107,7 +117,7 @@ class Library:
                        CASE WHEN kind='memory' THEN body END AS note
                 FROM items ORDER BY kind DESC,id DESC""")]
 
-    def search(self, query, kind, limit=4):
+    def search(self, query, kind, limit=4, *, vectors_for_turn=None):
         words = list(dict.fromkeys(w for w in re.findall(r"[^\W_]+", query.lower())
                                    if len(w) <= 64 and w not in
                                    {"the","a","an","what","are","is","in","of","and","my",
@@ -125,7 +135,7 @@ class Library:
             lexical = [dict(r) for r in rows]
             vectors = []
             if self.encoder is not None:
-                vectors = nearest(db, self.encoder, query, limit*2, kind)
+                vectors = nearest(db, self.encoder, query, limit*2, kind, vectors_for_turn)
             results = combine(lexical, vectors, limit)
             for row in results:
                 page = db.execute("SELECT page FROM pages WHERE item=? AND part=?",
@@ -134,8 +144,8 @@ class Library:
                     row["page"] = page[0]
             return results
 
-    def recall(self, query):
-        matches = self.search(query, "memory", 3)
+    def recall(self, query, *, vectors_for_turn=None):
+        matches = self.search(query, "memory", 3, vectors_for_turn=vectors_for_turn)
         ids = {r["id"] for r in matches}
         with self.connect() as db:
             recent = db.execute("""SELECT id,kind,title,1 AS part,body AS text

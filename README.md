@@ -6,6 +6,8 @@ no pretrained weights, downloaded tokenizer, teacher model or hosted inference A
 
 [Try the pilot in your browser](FOUNDATIONS.md#weekend-chat) or explore [data preparation, reasoning and native media training](FOUNDATIONS.md).
 
+Use [approved corrections](EXTRAS.md#improve-using-corrections) to teach Vidya across chats and [review agent outcomes and inference costs](OPERATIONS.md#agent-recovery-and-inference-costs).
+
 See [Local operations](OPERATIONS.md) for scheduled tasks, scoped API keys and model comparisons.
 
 Open **Studio** for [sampled live vision, deep research and document exports](STUDIO.md).

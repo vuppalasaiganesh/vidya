@@ -74,6 +74,11 @@ function displayEvent(run, item) {
   } else if (item.type==='done') {
     run.done=true;
     $('taskState').textContent=item.stopped+' · '+item.steps+' steps';
+    if (item.stats) {
+      const s=item.stats;
+      taskLine([s.attempts+' tool attempts', s.retries+' retries', s.denied+' denied',
+        s.duplicates+' repeats blocked', s.invalid_batches+' invalid batches', s.failed+' failed or skipped'].join(' · '));
+    }
     taskLine(item.answer || '');
     if (item.issues?.length) taskLine(item.issues.join('\n'));
     if (item.check) taskLine(item.check);

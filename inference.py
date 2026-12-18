@@ -127,14 +127,21 @@ class Engine:
         self.cos, self.sin = (t.to(self.device) for t in rope_tables(c))
 
     @torch.inference_mode()
-    def forward(self, ids, cache, start, features=False):
+    def forward(self, ids, cache, start, features=False, *, capacity=None, project_logits=True):
         c, w = self.cfg, self.weights
         end = start + len(ids)
-        if start < 0 or not ids or end > c.context:
+        capacity = c.context if capacity is None else capacity
+        if start < 0 or not ids or not end <= capacity <= c.context:
             raise ValueError("Invalid cache position")
         h = c.width//c.heads
         x = w["tokens.weight"].embed(torch.tensor(ids, dtype=torch.long, device=self.cos.device))
         cos, sin = self.cos[start:end].to(x.dtype), self.sin[start:end].to(x.dtype)
+        # Every layer attends to the same positions. A single token sees the entire prefix.
+        mask = None
+        if len(ids) > 1:
+            positions = torch.arange(end, device=x.device)
+            mask = positions[None, :] <= positions[start:, None]
+
         def norm(x, name):
             return F.rms_norm(x, (c.width,), w[name], c.norm_eps)
         for i in range(c.layers):
@@ -146,13 +153,14 @@ class Engine:
                 q = F.rms_norm(q, (h,), w[p+"q_norm.weight"], 1e-6)
                 k = F.rms_norm(k, (h,), w[p+"k_norm.weight"], 1e-6)
             if i not in cache:
-                cache[i] = x.new_empty((2, c.kv_heads, c.context, h))
+                if start:
+                    raise ValueError("Missing attention prefix")
+                cache[i] = x.new_empty((2, c.kv_heads, capacity, h))
+            elif cache[i].size(2) < end:
+                raise ValueError("Attention cache capacity exceeded")
             keys, values = cache[i].unbind(0)
             keys[:, start:end] = rotate(k, cos, sin)
             values[:, start:end] = v
-            mask = None
-            if len(ids) > 1:
-                mask = torch.arange(end, device=x.device)[None, :] <= torch.arange(start, end, device=x.device)[:, None]
             attn = F.scaled_dot_product_attention(
                 rotate(q, cos, sin), keys[:, :end], values[:, :end],
                 attn_mask=mask, enable_gqa=True)
@@ -169,6 +177,8 @@ class Engine:
                 x = x + project(p, y)
             if features and i+1 == max(1, 3*c.layers//4):
                 return F.normalize(x.float(), dim=-1).sum(0)
+        if not project_logits:
+            return None
         head = w["tokens.weight"] if c.tied else w["head.weight"]
         return head(norm(x[-1:], "norm.weight"))[0].float()
 
@@ -178,7 +188,7 @@ class Engine:
         if not ids:
             raise ValueError("Cannot embed empty text")
         cache = {}
-        total = sum(self.forward(ids[i:i+32], cache, i, features=True)
+        total = sum(self.forward(ids[i:i+32], cache, i, features=True, capacity=len(ids))
                     for i in range(0, len(ids), 32))
         return F.normalize(total, dim=0).cpu().numpy().astype("<f4")
 
@@ -200,12 +210,18 @@ class Engine:
         return torch.multinomial(probs, 1, generator=generator).item()
 
     def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0):
+        if not ids or maximum < 1 or len(ids) > self.cfg.context:
+            raise ValueError("Expected a nonempty prompt and a positive output budget")
+        maximum = min(maximum, self.cfg.context - len(ids) + 1)
+        # The final sampled token is never fed back to the model.
+        capacity = len(ids) + maximum - 1
         cache, output, emitted = {}, [], ""
         generator = None if seed is None else torch.Generator().manual_seed(seed)
         for start in range(0, len(ids), 32):
             if cancelled.is_set():
                 return
-            logits = self.forward(ids[start:start+32], cache, start)
+            logits = self.forward(ids[start:start+32], cache, start, capacity=capacity,
+                                  project_logits=start+32 >= len(ids))
         for i in range(maximum):
             if cancelled.is_set():
                 return
@@ -223,4 +239,4 @@ class Engine:
             yield delta, ("stop" if stop else "length") if final else None
             if final or cancelled.is_set():
                 return
-            logits = self.forward([token], cache, len(ids)+i)
+            logits = self.forward([token], cache, len(ids)+i, capacity=capacity)

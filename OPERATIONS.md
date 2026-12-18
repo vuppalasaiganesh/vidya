@@ -79,3 +79,41 @@ case gives exit code 1 after the new report is saved.
 The five examples are smoke checks only. Use [benchmarks.py](benchmarks.py)
 for standard academic and coding evaluations. Neither suite establishes
 parity with another assistant.
+
+## Agent recovery and inference costs
+
+The shared agent loop validates each batch before dispatch. Invalid calls
+and duplicate mutations in a batch send the model back for a revised request
+within its step budget. This is input validation only. A later tool failure
+does not undo earlier actions. A read tool that raises a connection error
+or timeout gets one retry after 250 ms, with another permission and budget
+check. Cancellation is cooperative and cannot undo a running command.
+
+The loop blocks identical send, cloud and self-modification attempts after
+dispatch in the same run, even after a timeout. Check external state before
+trying again. Separate runs and differently worded actions are independent.
+The Tasks panel reports counters when the agent supplies them. Denied and
+duplicate calls can also appear in failed or skipped totals. Coding checks
+report check_failed or check_skipped when the requested command failed or
+was declined after an answer.
+
+Packed inference reserves key and value tensors for prompt tokens plus
+the reply budget minus one, capped by context. The last sampled token does
+not need another forward pass. Each prompt chunk shares its attention mask
+across layers. Only the last chunk computes vocabulary logits. Embeddings
+use an input-sized cache. When memory and document search use the same
+question, they can share its vector within that turn. Reindexing commits
+in batches of 32 passages so completed batches survive interruption.
+
+Quality reports now include estimated attention cache bytes, prompt length
+and average time to first visible text for nonempty answers. Cache estimates
+exclude weights, temporary buffers and allocator overhead. Compare identical
+bundles, prompts, generation limits and devices before drawing conclusions
+about speed. No speedup has been measured yet.
+
+Deferred checks on the new computer, after installing engine dependencies:
+
+```sh
+make
+python -m unittest test_continuity test_inference test_agents test_safety test_library test_task_controls
+```

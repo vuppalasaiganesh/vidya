@@ -47,10 +47,16 @@ def evaluate(engine, cases, event, limit=64):
         if event.is_set():
             raise InterruptedError
         answer = "".join(pieces).strip()
-        rows.append(dict(id=case["id"], answer=answer, passed=answer == case["exact"].strip(),
+        cfg = engine.cfg
+        element_bytes = 4 if engine.device.type == "cpu" else 2
+        cache_bytes = 2 * cfg.layers * cfg.kv_heads * (cfg.width // cfg.heads) * (len(ids)+limit-1) * element_bytes
+        rows.append(dict(prompt_tokens=len(ids), kv_bytes_estimate=cache_bytes, id=case["id"], answer=answer, passed=answer == case["exact"].strip(),
                          seconds=elapsed, first_text_seconds=first, tokens=tokens))
     duration = sum(r["seconds"] for r in rows)
-    return dict(suite=hashlib.sha256(signature).hexdigest(), bundle=engine.fingerprint,
+    firsts = [row["first_text_seconds"] for row in rows if row["first_text_seconds"] is not None]
+    return dict(mean_first_text_seconds=mean(firsts) if firsts else None,
+                max_kv_bytes_estimate=max(row["kv_bytes_estimate"] for row in rows),
+                suite=hashlib.sha256(signature).hexdigest(), bundle=engine.fingerprint,
                 device=str(engine.device), limit=limit, created=time.time(), cases=rows,
                 accuracy=mean(r["passed"] for r in rows),
                 p95_seconds=sorted(r["seconds"] for r in rows)[math.ceil(.95*len(rows))-1],

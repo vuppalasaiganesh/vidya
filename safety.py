@@ -192,8 +192,16 @@ class Guard(Policy):
             if reason:
                 reason = f"Refused: {reason}."
             else:
+                # Another worker may have used the last slot during the argument checks.
                 with self.lock:
-                    self.counts[tool.risk] = self.counts.get(tool.risk, 0) + 1
+                    used = self.counts.get(tool.risk, 0)
+                    available = used < self.budget.get(tool.risk, 0)
+                    if available:
+                        self.counts[tool.risk] = used + 1
+                if not available:
+                    reason = f"Budget for {tool.risk} actions is used up."
+                    self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
+                    return False, reason
                 if self.flagged and tool.risk not in ("read", "network"):
                     if self.ask is None:
                         reason = ("Refused: untrusted content earlier flagged a possible prompt injection, "

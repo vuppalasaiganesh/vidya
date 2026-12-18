@@ -7,12 +7,27 @@ from pathlib import Path
 from knowledge import Library, clean
 
 
+def key_for(prompt):
+    return hashlib.sha256(" ".join(prompt.split()).casefold().encode()).hexdigest()
+
+
+def recall(library, prompt):
+    with library.connect() as db:
+        row = db.execute("SELECT answer FROM corrections WHERE key=?", (key_for(prompt),)).fetchone()
+    if row:
+        return dict(title="Approved correction", kind="correction", text=row["answer"])
+
+
+def forget(library, prompt):
+    key = key_for(clean(prompt, 16000))
+    with library.connect() as db:
+        return bool(db.execute("DELETE FROM corrections WHERE key=?", (key,)).rowcount)
+
+
 def record(library, prompt, answer):
     prompt, answer = clean(prompt, 16000), clean(answer, 16000)
-    key = hashlib.sha256(" ".join(prompt.split()).casefold().encode()).hexdigest()
+    key = key_for(prompt)
     with library.connect() as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS corrections(
-                    key TEXT PRIMARY KEY, prompt TEXT NOT NULL, answer TEXT NOT NULL)""")
         db.execute("INSERT OR REPLACE INTO corrections VALUES(?,?,?)", (key, prompt, answer))
 
 
@@ -21,15 +36,31 @@ def export(library, folder, tokenizer, context):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(str(tokenizer))
     with library.connect() as db:
-        rows = db.execute("SELECT * FROM corrections ORDER BY key").fetchall()
-    if len(rows) < 5:
-        raise ValueError("Review at least five distinct corrections before export.")
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT c.*, a.split FROM corrections c
+                           LEFT JOIN assignments a USING(key) ORDER BY c.key""").fetchall()
+        if len(rows) < 5:
+            raise ValueError("Review at least five distinct corrections before export.")
+        # Preserve the original sorted split on migration. Never reshuffle old examples.
+        assigned = sum(row["split"] is not None for row in rows)
+        valid = sum(row["split"] == "valid" for row in rows)
+        splits = {}
+        for row in rows:
+            split = row["split"]
+            if split is None:
+                split = "valid" if valid * 5 <= assigned else "train"
+                db.execute("INSERT INTO assignments VALUES(?,?)", (row["key"], split))
+                assigned += 1
+                valid += int(split == "valid")
+            splits[row["key"]] = split
+        if not 0 < valid < len(rows):
+            raise ValueError("Missing training or validation examples. Approve more distinct prompts.")
     examples = {"train": [], "valid": []}
-    for i, row in enumerate(rows):
+    for row in rows:
         turns = [dict(role="user", content=row["prompt"]),
                  dict(role="assistant", content=row["answer"])]
         encode(turns, tok, context)
-        examples["valid" if i % 5 == 0 else "train"].append(json.dumps(dict(messages=turns)))
+        examples[splits[row["key"]]].append(json.dumps(dict(messages=turns)))
     if folder.resolve().is_relative_to(Path(__file__).resolve().parent):
         raise ValueError("Keep feedback outside Git.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
