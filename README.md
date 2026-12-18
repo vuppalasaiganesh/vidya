@@ -69,11 +69,17 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | mcp_server.py | Model Context Protocol server for Claude and other agents |
 | knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
+| benchmarks.py | HellaSwag, ARC, MMLU, GSM8K, HumanEval and MBPP scores for a checkpoint |
+| recipes/open_data.py | Free, openly licensed web, code, math and chat data |
+| recipes/free_gpu.py and free_gpu.ipynb | Resumable training sessions on Kaggle, Colab or a laptop |
+| recipes/tool_traces.py | Verified tool-use dialogues for teaching the agent tools |
 | agents.py | Shared agent loop, local and remote brains, permission policy, audit log and CLI |
 | coding.py | Coding engine: workspace-locked read, search, edit, test and repair |
 | computer.py | Computer control through accessibility text, mouse and keyboard with approvals |
 | team.py | Multi-agent collaboration: planner, coder, tester, reviewer and researcher |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
+
+See [the free training plan](TRAINING_PLAN.md) to train Vidya part by part on free GPUs, with benchmarks after each part.
 
 See [agents](AUTOMATION.md) for the coding engine, computer control and multi-agent teams.
 

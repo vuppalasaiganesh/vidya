@@ -132,18 +132,16 @@ def run(args, rt, base):
                 loss = F.cross_entropy(scores.float(), y.flatten(), ignore_index=-100,
                                        reduction="sum")
             # FSDP averages gradients across ranks. Weight by all supervised tokens.
-            (loss * (rt.world / targets) + 0.01*balance/args.accumulate).backward()
+            rt.backward(loss * (rt.world / targets) + 0.01*balance/args.accumulate)
             total += loss.detach()
             del logits, scores, loss
-        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, foreach=False)
-        if hasattr(norm, "full_tensor"):
-            norm = norm.full_tensor()
-        if not torch.isfinite(norm).item():
-            raise FloatingPointError(f"Non-finite gradient at {step}")
-        opt.step()
+        try:
+            norm = rt.step(net, opt)
+        except FloatingPointError as exc:
+            raise FloatingPointError(f"Non-finite gradient at {step}") from exc
         mean = rt.sum(total).item()/targets
         tokens_seen += targets
-        rt.emit(dict(step=step, loss=mean, grad_norm=norm.item(), lr=lr,
+        rt.emit(dict(step=step, loss=mean, grad_norm=norm, lr=lr,
                      tokens_seen=tokens_seen, tokens_s=targets/(time.monotonic()-tick)), log)
         if step % args.interval == 0 or step == args.steps:
             save(rt, args.run, net, opt, dict(config=asdict(base.cfg), dataset=base.id,
