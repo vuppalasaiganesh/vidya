@@ -21,6 +21,8 @@ class Config:
     # Dense checkpoints retain their original serialized dataclass fields.
     experts = 1
     top_k = 1
+    tied = True  # output head shares the embedding matrix
+    norm_eps = 1e-5
 
     def parameters(self):
         d = self.width
@@ -28,7 +30,8 @@ class Config:
         qk = 2 * (d // self.heads) if self.qk_norm else 0
         router = self.experts if self.experts > 1 else 0
         ffn = 3*self.hidden*self.experts + router
-        return d * (self.vocab + 1 + self.layers * (2*d + 2*kv + ffn + 2)) + self.layers*qk
+        head = 0 if self.tied else self.vocab
+        return d * (self.vocab + head + 1 + self.layers * (2*d + 2*kv + ffn + 2)) + self.layers*qk
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,13 @@ class Mixture(Config):
             raise ValueError("Invalid expert configuration")
 
 
+@dataclass(frozen=True)
+class Imported(Config):
+    """Open weights converted into the Vidya layout by open_weights.py."""
+    tied: bool = False
+    norm_eps: float = 1e-6
+
+
 FULL = Config()
 PILOT = Config(vocab=4096, width=512, layers=8, heads=8,
                kv_heads=2, hidden=1536, context=256, rope_theta=10000.0)
@@ -49,6 +59,17 @@ SMALL = Config(vocab=32768, width=768, layers=12, heads=12, kv_heads=4, hidden=2
                context=1024, rope_theta=10000.0)
 BASE = Config(vocab=32768, width=1024, layers=24, heads=16, kv_heads=4, hidden=2816,
               context=2048, rope_theta=50000.0)
+# Qwen3 dense models (Apache-2.0) share this architecture exactly when head width is
+# width/heads. The vocabulary is the Qwen3 tokenizer plus Vidya's <eos> turn marker.
+QWEN3_VOCAB = 151670
+OPEN = {
+    "qwen3-1.7b": Imported(vocab=QWEN3_VOCAB, width=2048, layers=28, heads=16, kv_heads=8, hidden=6144,
+                           context=8192, rope_theta=1e6, tied=True),
+    "qwen3-8b": Imported(vocab=QWEN3_VOCAB, width=4096, layers=36, heads=32, kv_heads=8, hidden=12288,
+                         context=8192, rope_theta=1e6),
+    "qwen3-14b": Imported(vocab=QWEN3_VOCAB, width=5120, layers=40, heads=40, kv_heads=8, hidden=17408,
+                          context=8192, rope_theta=1e6),
+}
 
 
 def rope_tables(c, device=None):
@@ -109,8 +130,8 @@ class Block(nn.Module):
         self.c = c
         d = c.width
         self.k = d * c.kv_heads // c.heads
-        self.norm1 = nn.RMSNorm(d, eps=1e-5)
-        self.norm2 = nn.RMSNorm(d, eps=1e-5)
+        self.norm1 = nn.RMSNorm(d, eps=c.norm_eps)
+        self.norm2 = nn.RMSNorm(d, eps=c.norm_eps)
         self.qkv = nn.Linear(d, d + 2*self.k, bias=False)
         self.out = nn.Linear(d, d, bias=False)
         if c.experts > 1:
@@ -151,7 +172,9 @@ class Vidya(nn.Module):
         self.c = c
         self.tokens = nn.Embedding(c.vocab, c.width)
         self.blocks = nn.ModuleList(Block(c) for _ in range(c.layers))
-        self.norm = nn.RMSNorm(c.width, eps=1e-5)
+        self.norm = nn.RMSNorm(c.width, eps=c.norm_eps)
+        if not c.tied:
+            self.head = nn.Linear(c.width, c.vocab, bias=False)
         self.recompute = True  # activation checkpointing during training
         self.register_buffer("cos", None, persistent=False)
         self.register_buffer("sin", None, persistent=False)
@@ -184,7 +207,8 @@ class Vidya(nn.Module):
                 x, penalty = x
                 if penalty is not None:
                     penalties.append(penalty)
-        logits = F.linear(self.norm(x[:, -1:] if last_only else x), self.tokens.weight)
+        head = self.tokens.weight if self.c.tied else self.head.weight
+        logits = F.linear(self.norm(x[:, -1:] if last_only else x), head)
         if return_aux:
             aux = torch.stack(penalties).mean() if penalties else logits.new_zeros(())
             return logits, aux

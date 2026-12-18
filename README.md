@@ -69,6 +69,14 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | mcp_server.py | Model Context Protocol server for Claude and other agents |
 | knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
+| pipeline.py | One command for the whole training plan (from scratch or from open weights) |
+| open_weights.py | Import Qwen3 weights, LoRA/QLoRA adapters, export Vidya bundles |
+| assistant.py | One agent with the capabilities you switch on, behind the guard |
+| safety.py | Approvals, hard limits, injection flags, budgets, kill switch, audit chain |
+| research.py | Web, Wikipedia and arXiv research with citations; reviewed knowledge notes |
+| browser.py, cloud.py, gmail.py, mcp_client.py | Browser control, AWS plan/apply, Gmail, any MCP server |
+| senses.py, sandbox.py | Vision, video, speech, image generation; scratch environments |
+| evolve.py | Vidya proposing improvements to itself, gated by tests, safety evals and you |
 | benchmarks.py | HellaSwag, ARC, MMLU, GSM8K, HumanEval and MBPP scores for a checkpoint |
 | recipes/open_data.py | Free, openly licensed web, code, math and chat data |
 | recipes/free_gpu.py and free_gpu.ipynb | Resumable training sessions on Kaggle, Colab or a laptop |
@@ -78,6 +86,8 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | computer.py | Computer control through accessibility text, mouse and keyboard with approvals |
 | team.py | Multi-agent collaboration: planner, coder, tester, reviewer and researcher |
 | test_engine.py, test_workflows.py, test_inference.py and test_library.py | Deferred checks for the next development machine |
+
+See [capabilities](CAPABILITIES.md) for everything Vidya can do and how to switch it on, and [safety](SAFETY.md) for how it stays under your control.
 
 See [the free training plan](TRAINING_PLAN.md) to train Vidya part by part on free GPUs, with benchmarks after each part.
 

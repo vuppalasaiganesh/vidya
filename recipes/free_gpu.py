@@ -50,7 +50,10 @@ def make_plan(args, manifest):
     sys.path.insert(0, str(ROOT))
     from corpus import CONFIGS
     context = CONFIGS[manifest["profile"]].context
-    base = PLANS[args.profile]
+    base = dict(PLANS[args.profile])
+    for key in ("batch", "accumulate"):
+        if getattr(args, key, None):
+            base[key] = getattr(args, key)
     per_step = base["batch"] * base["accumulate"] * context
     steps = max(base["warmup"] + 10, int(args.tokens // per_step))
     return dict(profile=args.profile, steps=steps, tokens=steps * per_step, seed=args.seed,
@@ -90,6 +93,8 @@ def main():
     p.add_argument("--tokens", type=float, default=2.5e9, help="Total training tokens (first session)")
     p.add_argument("--minutes", type=float, default=500, help="Training time for this session")
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--batch", type=int, help="Micro-batch override (first session)")
+    p.add_argument("--accumulate", type=int, help="Gradient accumulation override (first session)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--previous", type=Path, action="append", default=[], help="Read-only earlier runs")
     p.add_argument("--hub-repo", help="Private Hugging Face repo to sync checkpoints through")

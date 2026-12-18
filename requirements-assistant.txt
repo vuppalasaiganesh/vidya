@@ -1,0 +1,15 @@
+# Assistant capabilities (install what you use). Engine requirements first.
+-r requirements-engine.txt
+-r requirements-extras.txt
+huggingface_hub>=0.30          # open-weights download
+transformers>=4.51             # parity tests and vision models
+bitsandbytes>=0.45; sys_platform == "linux" or sys_platform == "win32"   # QLoRA on NVIDIA GPUs
+playwright>=1.48               # browser (then: playwright install chromium)
+boto3>=1.35                    # AWS
+google-api-python-client>=2.150
+google-auth-oauthlib>=1.2      # Gmail sign-in in your browser
+faster-whisper>=1.1,<2         # speech to text
+kokoro>=0.9                    # text to speech
+soundfile>=0.12
+diffusers>=0.32                # image generation
+Pillow>=11.3

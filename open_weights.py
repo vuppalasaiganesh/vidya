@@ -1,0 +1,416 @@
+"""Grow Vidya from open weights: import a Qwen3 model, fine-tune adapters, export a bundle.
+
+Qwen3 dense models (Apache-2.0) use the same architecture as Vidya (RoPE, GQA,
+RMSNorm, SwiGLU, per-head QK-norm), so their weights load into model.Vidya
+directly. Instead of updating all 8 billion parameters, LoRA trains small
+low-rank adapters on the attention and MLP projections; with --four-bit the
+frozen base is held in 4-bit NF4 (QLoRA), which fits a 16-24 GB laptop GPU.
+
+    hf download Qwen/Qwen3-8B --local-dir ~/models/qwen3-8b
+    python open_weights.py check --weights ~/models/qwen3-8b --profile qwen3-8b
+    python open_weights.py adapt --weights ~/models/qwen3-8b --profile qwen3-8b \\
+        --train data/train.jsonl --valid data/valid.jsonl --run runs/adapt-8b --four-bit
+    python open_weights.py export --weights ~/models/qwen3-8b --profile qwen3-8b \\
+        --adapter runs/adapt-8b/step-002000 --out exports/vidya-8b-int4 --precision int4
+
+The exported bundle loads in inference.Engine, chat.py, agents.py and the MCP
+server like any Vidya export. It remains a derivative of the base model: keep
+its license and NOTICE, and say so when you share it.
+"""
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+import shutil
+import time
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from corpus import digest
+from model import OPEN, Vidya
+
+TARGETS = ("qkv", "out", "up", "down")
+TEMPLATE = "vidya-dialogue-v1"
+IM_END = "<|im_end|>"
+
+
+def hf_config(folder, profile):
+    """Check that a downloaded model matches the chosen profile exactly."""
+    cfg = OPEN[profile]
+    info = json.loads((folder / "config.json").read_text())
+    head = info.get("head_dim", info["hidden_size"] // info["num_attention_heads"])
+    rope = info.get("rope_parameters") or {}  # newer transformers nest RoPE settings here
+    info.setdefault("rope_theta", rope.get("rope_theta"))
+    scaling = info.get("rope_scaling") or (rope if rope.get("rope_type", "default") != "default" else None)
+    expected = dict(hidden_size=cfg.width, num_hidden_layers=cfg.layers, num_attention_heads=cfg.heads,
+                    num_key_value_heads=cfg.kv_heads, intermediate_size=cfg.hidden,
+                    tie_word_embeddings=cfg.tied, rope_theta=cfg.rope_theta)
+    wrong = {k: (info.get(k), v) for k, v in expected.items() if info.get(k) != v}
+    if info.get("model_type") != "qwen3":
+        wrong["model_type"] = (info.get("model_type"), "qwen3")
+    if head != cfg.width // cfg.heads:
+        wrong["head_dim"] = (head, cfg.width // cfg.heads)
+    if scaling:
+        wrong["rope_scaling"] = (scaling, None)
+    if wrong:
+        raise ValueError(f"{folder} is not {profile}: " + ", ".join(f"{k} is {a}, expected {b}"
+                                                                 for k, (a, b) in wrong.items()))
+    return cfg
+
+
+def vidya_tokenizer(folder, cfg):
+    """The base tokenizer plus Vidya's <eos> turn marker. Returns (tokenizer, eos id, im_end id)."""
+    from tokenizers import AddedToken, Tokenizer
+    tok = Tokenizer.from_file(str(folder / "tokenizer.json"))
+    if tok.token_to_id("<eos>") is None:
+        tok.add_special_tokens([AddedToken("<eos>", special=True, normalized=False)])
+    eos, im_end = tok.token_to_id("<eos>"), tok.token_to_id(IM_END)
+    if tok.get_vocab_size() != cfg.vocab or eos != cfg.vocab - 1 or im_end is None:
+        raise ValueError(f"Tokenizer has {tok.get_vocab_size()} tokens; this profile expects {cfg.vocab}.")
+    return tok, eos, im_end
+
+
+class Weights:
+    """Lazy access to Hugging Face SafeTensors shards under Vidya parameter names."""
+    def __init__(self, folder, cfg, im_end):
+        self.folder, self.cfg, self.im_end = folder, cfg, im_end
+        index = folder / "model.safetensors.index.json"
+        if index.exists():
+            self.where = json.loads(index.read_text())["weight_map"]
+        else:
+            from safetensors import safe_open
+            with safe_open(folder / "model.safetensors", "pt") as f:
+                self.where = {k: "model.safetensors" for k in f.keys()}
+        self.handles = {}
+
+    def raw(self, name):
+        from safetensors import safe_open
+        file = self.where[name]
+        if file not in self.handles:
+            self.handles[file] = safe_open(self.folder / file, "pt")
+        return self.handles[file].get_tensor(name)
+
+    def vocab_rows(self, name):
+        table = self.raw(name)[: self.cfg.vocab - 1]
+        # <eos> starts as the base model's end-of-turn token, so stopping works from step zero.
+        return torch.cat((table, table[self.im_end: self.im_end + 1]))
+
+    def get(self, name):
+        if name == "tokens.weight":
+            return self.vocab_rows("model.embed_tokens.weight")
+        if name == "head.weight":
+            return self.vocab_rows("lm_head.weight")
+        if name == "norm.weight":
+            return self.raw("model.norm.weight")
+        _, i, rest = name.split(".", 2)
+        p = f"model.layers.{i}."
+        if rest == "qkv.weight":
+            return torch.cat([self.raw(p + f"self_attn.{x}_proj.weight") for x in "qkv"])
+        if rest == "up.weight":
+            return torch.cat([self.raw(p + f"mlp.{x}_proj.weight") for x in ("gate", "up")])
+        simple = {"out.weight": "self_attn.o_proj.weight", "down.weight": "mlp.down_proj.weight",
+                  "norm1.weight": "input_layernorm.weight", "norm2.weight": "post_attention_layernorm.weight",
+                  "q_norm.weight": "self_attn.q_norm.weight", "k_norm.weight": "self_attn.k_norm.weight"}
+        return self.raw(p + simple[rest])
+
+
+def load_model(folder, profile, device, dtype):
+    cfg = hf_config(folder, profile)
+    tok, eos, im_end = vidya_tokenizer(folder, cfg)
+    source = Weights(folder, cfg, im_end)
+    with torch.device("meta"):
+        net = Vidya(cfg)
+    net.to_empty(device="cpu")  # RoPE tables are built in float64, which some GPUs lack
+    with torch.no_grad():
+        for name, param in net.named_parameters():
+            value = source.get(name)
+            if value.shape != param.shape:
+                raise ValueError(f"{name}: {tuple(value.shape)} does not fit {tuple(param.shape)}")
+            param.copy_(value.to(dtype))
+    net.reset_rope()
+    return net.to(device=device, dtype=dtype), tok, eos
+
+
+class LoRA(nn.Module):
+    """y = base(x) + (alpha / rank) * B(A(dropout(x))), with B starting at zero."""
+    def __init__(self, base, rank, alpha, dropout=0.05):
+        super().__init__()
+        self.base = base
+        self.rank, self.scale = rank, alpha / rank
+        self.a = nn.Parameter(torch.empty(rank, base.in_features))
+        self.b = nn.Parameter(torch.zeros(base.out_features, rank))
+        nn.init.kaiming_uniform_(self.a, a=math.sqrt(5))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        delta = F.linear(F.linear(self.drop(x).to(self.a.dtype), self.a), self.b) * self.scale
+        return self.base(x) + delta.to(x.dtype)
+
+    def merged(self):
+        return self.scale * (self.b.float() @ self.a.float())
+
+
+def four_bit(net):
+    """Hold frozen block projections in NF4 (QLoRA). Needs CUDA and bitsandbytes."""
+    import bitsandbytes as bnb
+    for block in net.blocks:
+        for name in TARGETS:
+            old = getattr(block, name)
+            new = bnb.nn.Linear4bit(old.in_features, old.out_features, bias=False,
+                                    compute_dtype=torch.bfloat16, quant_type="nf4")
+            new.weight = bnb.nn.Params4bit(old.weight.data.cpu(), requires_grad=False, quant_type="nf4")
+            setattr(block, name, new.cuda())
+    torch.cuda.empty_cache()
+
+
+def inject(net, rank, alpha, dropout=0.05):
+    for p in net.parameters():
+        p.requires_grad_(False)
+    layers = {}
+    for i, block in enumerate(net.blocks):
+        for name in TARGETS:
+            base = getattr(block, name)
+            lora = LoRA(base, rank, alpha, dropout).to(base.weight.device)
+            setattr(block, name, lora)
+            layers[f"blocks.{i}.{name}"] = lora
+    return layers
+
+
+def adapter_state(layers):
+    out = {}
+    for key, lora in layers.items():
+        out[key + ".a"] = lora.a.detach().float().cpu().contiguous()
+        out[key + ".b"] = lora.b.detach().float().cpu().contiguous()
+    return out
+
+
+def save_adapter(folder, layers, meta, opt=None):
+    from safetensors.torch import save_file
+    stage = folder.with_name(folder.name + ".partial")
+    stage.mkdir(parents=True, exist_ok=True)
+    save_file(adapter_state(layers), str(stage / "adapter.safetensors"))
+    if opt is not None:
+        torch.save(opt.state_dict(), stage / "optimizer.pt")
+    (stage / "adapter.json").write_text(json.dumps(meta, indent=2))
+    if folder.exists():
+        shutil.rmtree(folder)
+    stage.rename(folder)
+
+
+def load_adapter(folder, layers):
+    from safetensors.torch import load_file
+    state = load_file(str(folder / "adapter.safetensors"))
+    if set(state) != set(adapter_state(layers)):
+        raise ValueError("Adapter does not match this model and rank.")
+    with torch.no_grad():
+        for key, lora in layers.items():
+            lora.a.copy_(state[key + ".a"])
+            lora.b.copy_(state[key + ".b"])
+    return json.loads((folder / "adapter.json").read_text())
+
+
+def read_rows(path, tok, context):
+    from finetune import encode
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            item = json.loads(line)
+            try:
+                rows.append(encode(item["messages"], tok, context, item.get("tools"))[0])
+            except ValueError:
+                continue  # too long for the chosen context
+    if not rows:
+        raise ValueError(f"No usable dialogues in {path}")
+    return rows
+
+
+def batch(rows, device):
+    width = max(r.shape[1] for r in rows)
+    ids = torch.zeros(len(rows), width, dtype=torch.long)
+    labels = torch.full((len(rows), width), -100, dtype=torch.long)
+    for i, r in enumerate(rows):
+        ids[i, : r.shape[1]], labels[i, : r.shape[1]] = r[0], r[1]
+    return ids.to(device), labels.to(device)
+
+
+def loss_of(net, ids, labels):
+    logits = net(ids)
+    return F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(), ignore_index=-100)
+
+
+def latest(run):
+    found = sorted(run.glob("step-*/adapter.json"))
+    return found[-1].parent if found else None
+
+
+def adapt(args):
+    cuda = torch.cuda.is_available()
+    device = torch.device("cuda" if cuda else "mps" if torch.backends.mps.is_available() else "cpu")
+    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float16 if cuda else torch.float32
+    if args.four_bit and not cuda:
+        raise SystemExit("--four-bit needs an NVIDIA GPU and bitsandbytes.")
+    net, tok, _ = load_model(args.weights, args.profile, "cpu" if args.four_bit else device, dtype)
+    if args.four_bit:
+        net.tokens.cuda(), net.norm.cuda()
+        if not net.c.tied:
+            net.head.cuda()
+        for block in net.blocks:
+            for part in ("norm1", "norm2", "q_norm", "k_norm"):
+                getattr(block, part).cuda()
+        four_bit(net)
+        net.reset_rope()
+    layers = inject(net, args.rank, args.alpha)
+    net.recompute = True
+    context = min(args.context, net.c.context)
+    train, valid = read_rows(args.train, tok, context), read_rows(args.valid, tok, context)
+    params = [p for p in net.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.99))
+    plan = dict(profile=args.profile, rank=args.rank, alpha=args.alpha, lr=args.lr, steps=args.steps,
+                batch=args.batch, accumulate=args.accumulate, context=context, seed=args.seed,
+                four_bit=args.four_bit, base=hashlib.sha256((args.weights / "config.json").read_bytes()).hexdigest(),
+                train=digest(args.train), template=TEMPLATE)
+    start = 0
+    resume = latest(args.run)
+    if resume:
+        meta = load_adapter(resume, layers)
+        if meta["plan"] != plan:
+            raise SystemExit(f"{resume} was trained with different settings; use a new --run folder.")
+        opt.load_state_dict(torch.load(resume / "optimizer.pt", weights_only=True))
+        start = meta["step"]
+        print(f"Resuming from {resume} at step {start}", flush=True)
+    scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
+    trainable = sum(p.numel() for p in params)
+    print(f"{args.profile}: training {trainable / 1e6:.1f}M adapter parameters on {len(train)} dialogues "
+          f"({device}, {dtype}{', 4-bit base' if args.four_bit else ''})", flush=True)
+    began = time.time()
+    for step in range(start + 1, args.steps + 1):
+        rng = random.Random(f"{args.seed}/{step}")
+        lr = args.lr * min(1, step / max(1, args.warmup)) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / args.steps)))
+        for group in opt.param_groups:
+            group["lr"] = lr
+        net.train()
+        total = 0.0
+        for _ in range(args.accumulate):
+            ids, labels = batch(rng.sample(train, min(args.batch, len(train))), device)
+            with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+                loss = loss_of(net, ids, labels) / args.accumulate
+            (scaler.scale(loss) if scaler else loss).backward()
+            total += loss.item()
+        if scaler:
+            scaler.unscale_(opt)
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        (scaler.step(opt), scaler.update()) if scaler else opt.step()
+        opt.zero_grad(set_to_none=True)
+        out = dict(step=step, loss=round(total, 4), lr=lr, grad_norm=round(norm.item(), 3))
+        timeout = args.stop_after_minutes and time.time() - began > args.stop_after_minutes * 60
+        if step % args.eval_every == 0 or step == args.steps or timeout:
+            net.eval()
+            with torch.no_grad(), torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+                sample = valid[: args.eval_rows]
+                out["valid_loss"] = round(sum(loss_of(net, *batch([r], device)).item() for r in sample) / len(sample), 4)
+            save_adapter(args.run / f"step-{step:06d}", layers, dict(step=step, plan=plan, valid=out["valid_loss"]), opt)
+        print(json.dumps(out), flush=True)
+        if timeout:
+            print(json.dumps(dict(stopped="time budget", step=step)), flush=True)
+            break
+
+
+@torch.no_grad()
+def export(args):
+    from export import FORMAT, pack
+    from safetensors.torch import load_file, save_file
+    cfg = hf_config(args.weights, args.profile)
+    tok, _, im_end = vidya_tokenizer(args.weights, cfg)
+    source = Weights(args.weights, cfg, im_end)
+    deltas, meta = {}, None
+    if args.adapter:
+        meta = json.loads((args.adapter / "adapter.json").read_text())
+        if meta["plan"]["profile"] != args.profile:
+            raise SystemExit("The adapter was trained for a different profile.")
+        state = load_file(str(args.adapter / "adapter.safetensors"))
+        scale = meta["plan"]["alpha"] / meta["plan"]["rank"]
+        for key in {k.rsplit(".", 1)[0] for k in state}:
+            deltas[key + ".weight"] = (state[key + ".a"], state[key + ".b"], scale)
+    elif not args.allow_untuned:
+        raise SystemExit("Give --adapter. Untuned base weights do not speak the Vidya dialogue format.")
+    out = args.out
+    if out.exists():
+        raise FileExistsError(out)
+    stage = out.with_name(out.name + ".partial")
+    stage.mkdir(parents=True)
+    tok.save(str(stage / "tokenizer.json"))
+    for extra in ("LICENSE", "NOTICE"):
+        if (args.weights / extra).exists():
+            shutil.copy(args.weights / extra, stage / f"BASE_{extra}")
+    with torch.device("meta"):
+        shapes = Vidya(cfg).state_dict()
+    index = {}
+    for i, (name, spec) in enumerate(shapes.items()):
+        weight = source.get(name).float()
+        if name in deltas:
+            a, b, scale = deltas[name]
+            weight += scale * (b @ a)
+        path = stage / f"weight-{i:04d}.safetensors"
+        save_file(pack(weight, args.precision), str(path))
+        index[name] = dict(file=path.name, shape=list(spec.shape), sha256=digest(path))
+        if i % 20 == 0:
+            print(f"{i + 1}/{len(shapes)} {name}", flush=True)
+    info = dict(format=FORMAT, precision=args.precision, profile=args.profile, config=asdict(cfg),
+                source_step=meta["step"] if meta else 0, dataset="open:" + args.weights.name,
+                template=TEMPLATE if meta else None, group_size=64, weights=index,
+                tokenizer_sha256=digest(stage / "tokenizer.json"),
+                base=dict(folder=args.weights.name, note="Derivative of open weights; see BASE_LICENSE."))
+    (stage / "bundle.json").write_text(json.dumps(info, indent=2))
+    stage.rename(out)
+    print(f"Wrote {out}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("check", "adapt", "export"):
+        s = sub.add_parser(name)
+        s.add_argument("--weights", type=Path, required=True, help="Downloaded Hugging Face model folder")
+        s.add_argument("--profile", choices=sorted(OPEN), required=True)
+    a = sub.choices["adapt"]
+    a.add_argument("--train", type=Path, required=True)
+    a.add_argument("--valid", type=Path, required=True)
+    a.add_argument("--run", type=Path, required=True)
+    a.add_argument("--four-bit", action="store_true", help="QLoRA: frozen base in NF4 (CUDA)")
+    a.add_argument("--rank", type=int, default=16)
+    a.add_argument("--alpha", type=float, default=32)
+    a.add_argument("--lr", type=float, default=2e-4)
+    a.add_argument("--steps", type=int, default=2000)
+    a.add_argument("--warmup", type=int, default=50)
+    a.add_argument("--batch", type=int, default=1)
+    a.add_argument("--accumulate", type=int, default=16)
+    a.add_argument("--context", type=int, default=4096)
+    a.add_argument("--eval-every", type=int, default=200)
+    a.add_argument("--eval-rows", type=int, default=64)
+    a.add_argument("--seed", type=int, default=7)
+    a.add_argument("--stop-after-minutes", type=float, default=0)
+    e = sub.choices["export"]
+    e.add_argument("--adapter", type=Path)
+    e.add_argument("--out", type=Path, required=True)
+    e.add_argument("--precision", choices=("int4", "int8"), default="int4")
+    e.add_argument("--allow-untuned", action="store_true")
+    args = p.parse_args()
+    args.weights = args.weights.expanduser()
+    if args.command == "check":
+        cfg = hf_config(args.weights, args.profile)
+        vidya_tokenizer(args.weights, cfg)
+        print(f"{args.weights} matches {args.profile}: {cfg.parameters() / 1e9:.2f}B parameters.")
+    elif args.command == "adapt":
+        args.run = args.run.expanduser()
+        adapt(args)
+    else:
+        export(args)
+
+
+if __name__ == "__main__":
+    main()

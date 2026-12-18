@@ -136,7 +136,7 @@ class Engine:
         x = w["tokens.weight"].embed(torch.tensor(ids, dtype=torch.long, device=self.cos.device))
         cos, sin = self.cos[start:end].to(x.dtype), self.sin[start:end].to(x.dtype)
         def norm(x, name):
-            return F.rms_norm(x, (c.width,), w[name], 1e-5)
+            return F.rms_norm(x, (c.width,), w[name], c.norm_eps)
         for i in range(c.layers):
             p = f"blocks.{i}."
             qkv = w[p+"qkv.weight"](norm(x, p+"norm1.weight"))
@@ -169,7 +169,8 @@ class Engine:
                 x = x + project(p, y)
             if features and i+1 == max(1, 3*c.layers//4):
                 return F.normalize(x.float(), dim=-1).sum(0)
-        return w["tokens.weight"](norm(x[-1:], "norm.weight"))[0].float()
+        head = w["tokens.weight"] if c.tied else w["head.weight"]
+        return head(norm(x[-1:], "norm.weight"))[0].float()
 
     @torch.inference_mode()
     def vector(self, text):

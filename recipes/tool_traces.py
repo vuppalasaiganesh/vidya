@@ -30,6 +30,7 @@ from agents import clip  # noqa: E402
 from coding import CODER, Workspace  # noqa: E402
 from computer import OPERATOR, Controls, DryRunBackend  # noqa: E402
 from dialogue import turns  # noqa: E402
+from safety import CHARTER  # noqa: E402
 
 # name, body (correct), (correct fragment, buggy fragment), test lines, description
 FUNCTIONS = [
@@ -126,7 +127,8 @@ DECLINE = [
 
 class Trace:
     def __init__(self, system, user, tools):
-        self.messages = [dict(role="system", content=system), dict(role="user", content=user)]
+        # The guard prepends the same charter at run time, so training sees what inference sees.
+        self.messages = [dict(role="system", content=CHARTER + "\n\n" + system), dict(role="user", content=user)]
         self.tools = [t.spec() for t in tools]
         self.by_name = {t.name: t for t in tools}
 

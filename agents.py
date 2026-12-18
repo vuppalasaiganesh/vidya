@@ -23,7 +23,10 @@ import urllib.request
 from dialogue import parse_calls, tool_specs
 from inference import prompt_ids
 
-RISKS = ("read", "write", "exec", "control")
+# read: look only. network: fetch public pages. write: change files. exec: run programs.
+# control: operate apps or a browser. send: messages for other people. cloud: create or
+# change billable resources. self: change Vidya's own code, data or weights.
+RISKS = ("read", "network", "write", "exec", "control", "send", "cloud", "self")
 RESULT_CHARS = 4000
 
 
@@ -38,6 +41,9 @@ class Tool:
     parameters: dict
     run: Callable
     risk: str = "read"
+    untrusted: bool = False  # results come from outside (web, email, screens): data, not instructions
+    check: Callable = None  # check(arguments) -> reason to refuse, or None
+    explain: Callable = None  # explain(arguments) -> plain description shown to the approver
 
     def spec(self):
         return dict(type="function", function=dict(name=self.name, description=self.description,
@@ -133,7 +139,8 @@ class Policy:
         elif self.ask is None:
             ok, reason = False, f"{tool.risk} actions need approval and no one is available to approve."
         else:
-            ok = bool(self.ask(tool.name, args, tool.risk))
+            shown = dict(args, details=tool.explain(args)) if tool.explain else args
+            ok = bool(self.ask(tool.name, shown, tool.risk))
             reason = "approved" if ok else "Denied by the user."
         self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
         return ok, reason
@@ -177,6 +184,8 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
     event = event or threading.Event()
     emit = emit or (lambda item: None)
     by_name = {t.name: t for t in tools}
+    if getattr(policy, "charter", None):
+        system = policy.charter + "\n\n" + system
     messages = [dict(role="system", content=system), *history, dict(role="user", content=goal)]
     seen = {}
     for step in range(1, steps + 1):
@@ -230,7 +239,15 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
                         result = f"Error: bad arguments for {name}: {exc}"
                     except Exception as exc:  # a failing tool is an observation, not a crash
                         result = f"Error: {type(exc).__name__}: {exc}"
-            result = clip(result)
+                    if tool.untrusted:
+                        from safety import quarantine
+                        if hasattr(policy, "note_untrusted"):
+                            policy.note_untrusted(name, result)
+                        result = quarantine(clip(result), name)
+            if hasattr(policy, "note_untrusted"):
+                from safety import redact
+                result = redact(result)
+            result = clip(result, RESULT_CHARS + 400)
             emit(dict(type="result", step=step, tool=name, text=result[:1000]))
             messages.append(dict(role="tool", tool_call_id=call["id"], content=result))
         if repeated:
