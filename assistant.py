@@ -105,10 +105,18 @@ def build(args, cleanups=None):
     if args.computer:
         from computer import Controls, MacBackend
         tools += Controls(MacBackend(), apps=args.allow_app).tools()
+    if getattr(args, "github", False):
+        from github_connector import GitHubConnector
+        tools += GitHubConnector(default_owner=getattr(args, "github_owner", None)).tools()
+    if getattr(args, "docs", None):
+        from documents import DocumentReader
+        tools += DocumentReader(args.docs).tools()
     if args.senses:
         from local_media import LocalMedia
-        from senses import Senses
-        tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model)).tools()
+        from senses import LocalVideoGen, Senses
+        vgen = LocalVideoGen(args.video_model) if getattr(args, "video_model", None) else None
+        tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model),
+                        video_gen=vgen, speech_voice=getattr(args, "voice", None)).tools()
     names = [t.name for t in tools]
     if len(names) != len(set(names)):
         seen, unique = set(), []
@@ -130,7 +138,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bundle", help="Export folder, or http://host:port of a running chat.py")
     p.add_argument("task")
-    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "sandbox", "computer", "senses", "headless", "allow_private"):
+    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "github", "sandbox", "computer", "senses", "headless", "allow_private"):
         p.add_argument("--" + flag.replace("_", "-"), action="store_true")
     p.add_argument("--remote-browser", help="Remote Chromium CDP or Playwright WebSocket URL")
     p.add_argument("--remote-browser-mode", choices=["auto", "cdp", "ws"], default="auto")
@@ -148,6 +156,10 @@ def main():
     p.add_argument("--media-folder", action="append")
     p.add_argument("--speech-model")
     p.add_argument("--vision-model")
+    p.add_argument("--video-model", help="Local diffusers video model folder")
+    p.add_argument("--voice", help="Voice name for TTS output")
+    p.add_argument("--github-owner", help="Default GitHub owner/org for --github")
+    p.add_argument("--docs", action="append", help="Folder(s) for universal document reader")
     p.add_argument("--store", type=Path, default=Path("~/.vidya/knowledge"))
     p.add_argument("--auto", default="", help="Pre-approve: write, exec, control, network")
     p.add_argument("--max-tools", type=int, default=32, help="Maximum active tools (up to 64)")
