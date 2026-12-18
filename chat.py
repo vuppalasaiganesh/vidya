@@ -477,7 +477,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.error("Remove sensitive information before saving corrections.", 403)
                 if body.get("approved") is not True:
                     return self.error("Review and approve a corrected answer first.")
-                record(self.server.library, body.get("prompt"), body.get("answer"))
+                record(self.server.library, body.get("prompt"), body.get("answer"),
+                       kaggle=body.get("kaggle"))
                 return self.reply({"saved": True})
             if self.path == "/director/analyze":
                 prompt = body.get("prompt")
@@ -799,6 +800,7 @@ if __name__ == "__main__":
     p.add_argument("--exchange", type=Path, help="Existing dedicated folder for explicit Studio file handoffs")
     p.add_argument("--speculate", type=int, choices=range(9), default=0, help="Greedy prompt lookup draft size")
     p.add_argument("--million", action="store_true", help="Experimental sparse inference up to 1,048,576 positions")
+    p.add_argument("--adapter", type=Path, help="Reviewed continuous learning state")
     p.add_argument("--prefill", type=int, help="Prompt batch size in tokens (1-512)")
     p.add_argument("--expand-mb", type=int, default=0, help="MiB budget for selected expanded GPU weights")
     p.add_argument("--semantic", action="store_true", help="Index documents and saved memories with local Vidya vectors")
@@ -837,6 +839,9 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu,
                     prefill=args.prefill, expand_mb=args.expand_mb, speculate=args.speculate)
+    if args.adapter:
+        from continual_learning import attach
+        attach(engine, args.adapter)
     if args.million:
         from sparse_context import extend
         extend(engine)

@@ -26,6 +26,8 @@ class Library:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS corrections(
                   key TEXT PRIMARY KEY, prompt TEXT NOT NULL, answer TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS kaggle_consent(
+                  key TEXT PRIMARY KEY, category TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS assignments(
                   key TEXT PRIMARY KEY, split TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS items(

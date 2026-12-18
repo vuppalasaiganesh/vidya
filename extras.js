@@ -31,6 +31,8 @@ $('draw').onclick = async () => {
   finally { mediaBusy = $('draw').disabled = $('closeArt').disabled = $('artPrompt').disabled = false; }
 };
 function correctAnswer(prompt, answer) {
+  $('allowKaggle').checked = false;
+  $('gap').value = 'other';
   $('correctPrompt').value = prompt;
   $('correctAnswer').value = answer;
   $('feedbackStatus').textContent = '';
@@ -41,7 +43,8 @@ $('approve').onclick = async () => {
   $('forgetCorrection').disabled = $('approve').disabled = true;
   try {
     await libraryRequest('/feedback', {prompt:$('correctPrompt').value,
-      answer:$('correctAnswer').value, approved:true});
+      answer:$('correctAnswer').value, approved:true,
+      kaggle:$('allowKaggle').checked ? $('gap').value : null});
     $('correction').close();
     $('status').textContent = 'Correction saved locally. Enable Corrections to reuse it.';
   } catch (error) { $('feedbackStatus').textContent = error.message; }

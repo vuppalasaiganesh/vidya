@@ -21,23 +21,42 @@ def recall(library, prompt):
 def forget(library, prompt):
     key = key_for(clean(prompt, 16000))
     with library.connect() as db:
+        db.execute("DELETE FROM kaggle_consent WHERE key=?", (key,))
         return bool(db.execute("DELETE FROM corrections WHERE key=?", (key,)).rowcount)
 
 
-def record(library, prompt, answer):
+CATEGORIES = ("facts", "reasoning", "code", "style", "other")
+
+
+def screen_pair(prompt, answer):
+    from safety import has_secret, normalize_text, redact, suspicious
+    for value in (prompt, answer):
+        text = normalize_text(clean(value, 16000))
+        if (not text.strip() or has_secret(text) or redact(text) != text or suspicious(text)
+                or any(tag in text.lower() for tag in
+                       ("<eos>", "<tool_call>", "</tool_call>", "<think>", "</think>"))):
+            raise ValueError("Remove sensitive data, control tags or suspicious instructions.")
+
+
+def record(library, prompt, answer, *, kaggle=None):
     prompt, answer = clean(prompt, 16000), clean(answer, 16000)
     key = key_for(prompt)
     with library.connect() as db:
+        db.execute("DELETE FROM kaggle_consent WHERE key=?", (key,))
+        if kaggle is not None:
+            if kaggle not in CATEGORIES:
+                raise ValueError("Choose a correction category.")
+            screen_pair(prompt, answer)
+            db.execute("INSERT INTO kaggle_consent VALUES(?,?)", (key, kaggle))
         db.execute("INSERT OR REPLACE INTO corrections VALUES(?,?,?)", (key, prompt, answer))
 
 
-def export(library, folder, tokenizer, context):
-    from finetune import encode
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(str(tokenizer))
+def assigned_rows(library, cloud=False):
+    selection = ("c.*, a.split, k.category" if cloud else "c.*, a.split")
+    consent = "JOIN kaggle_consent k USING(key)" if cloud else ""
     with library.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute("""SELECT c.*, a.split FROM corrections c
+        rows = db.execute(f"""SELECT {selection} FROM corrections c {consent}
                            LEFT JOIN assignments a USING(key) ORDER BY c.key""").fetchall()
         if len(rows) < 5:
             raise ValueError("Review at least five distinct corrections before export.")
@@ -55,6 +74,14 @@ def export(library, folder, tokenizer, context):
             splits[row["key"]] = split
         if not 0 < valid < len(rows):
             raise ValueError("Missing training or validation examples. Approve more distinct prompts.")
+    return rows, splits
+
+
+def export(library, folder, tokenizer, context):
+    from finetune import encode
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(str(tokenizer))
+    rows, splits = assigned_rows(library)
     examples = {"train": [], "valid": []}
     for row in rows:
         turns = [dict(role="user", content=row["prompt"]),

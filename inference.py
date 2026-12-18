@@ -170,7 +170,7 @@ class Engine:
         self.cos, self.sin = (t.to(self.device) for t in rope_tables(c))
 
     @torch.inference_mode()
-    def forward(self, ids, cache, start, features=False, *, capacity=None, project_logits=True, all_logits=False):
+    def forward(self, ids, cache, start, features=False, *, capacity=None, project_logits=True, all_logits=False, hidden=False):
         c, w = self.cfg, self.weights
         end = start + len(ids)
         capacity = c.context if capacity is None else capacity
@@ -233,9 +233,13 @@ class Engine:
         if not project_logits:
             return None
         head = w["tokens.weight"] if c.tied else w["head.weight"]
-        if all_logits:
-            return head(norm(x, "norm.weight")).float()
-        return head(norm(x[-1:], "norm.weight"))[0].float()
+        x = norm(x if hidden or all_logits else x[-1:], "norm.weight")
+        if hidden:
+            return x
+        if getattr(self, "adapter", None) is not None:
+            x = self.adapter(x)
+        logits = head(x).float()
+        return logits if all_logits else logits[0]
 
     @torch.inference_mode()
     def vector(self, text):
