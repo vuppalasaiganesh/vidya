@@ -1,5 +1,7 @@
 """Pull-based Vidya workers. Only the holder of a live lease can advance a run."""
 import argparse
+from contextlib import contextmanager
+import threading
 import json
 import math
 from pathlib import Path
@@ -27,13 +29,41 @@ def enqueue(state, snapshot):
     return state, None
 
 
+def status(task, now):
+    if "result" in task:
+        return "done"
+    if task.get("expires", 0) > now:
+        return "leased"
+    if task.get("failures", 0) >= 3:
+        return "blocked"
+    return "cooldown" if task.get("retry_at", 0) > now else "waiting"
+
+
+def control(state, command, index=None):
+    if not state:
+        raise ValueError("Initialize the queue first")
+    if command == "retry":
+        if not 0 <= index < len(state["jobs"]):
+            raise ValueError("Unknown job")
+        task = state["jobs"][index]
+        if status(task, time.time()) not in ("cooldown", "blocked"):
+            raise ValueError("Only failed jobs can be reset")
+        for key in ("failures", "retry_at", "error"):
+            task.pop(key, None)
+    else:
+        state["paused"] = command == "pause"
+    return state, None
+
+
 def claim(state, role, owner, seconds, now):
     if not state:
         raise ValueError("Initialize the queue first")
+    if state.get("paused"):
+        return None, None
     if role == "train" and any(j["kind"] == "audit" and "result" not in j for j in state["jobs"]):
         return None, None
     for index, task in enumerate(state["jobs"]):
-        if task["kind"] != role or "result" in task or task.get("expires", 0) > now:
+        if task["kind"] != role or status(task, now) != "waiting":
             continue
         task.update(owner=owner, expires=now+seconds, token=uuid.uuid4().hex,
                     attempts=task["attempts"]+1)
@@ -41,10 +71,63 @@ def claim(state, role, owner, seconds, now):
     return None, None
 
 
+def renew(state, index, token, seconds, now):
+    task = state["jobs"][index]
+    if task.get("token") != token or task.get("expires", 0) <= now:
+        raise ValueError("Lease no longer owned by this worker")
+    task["expires"] = max(task["expires"], now + seconds)
+    return state, None
+
+
+def failed(state, index, token, error, now):
+    task = state["jobs"][index]
+    if task.get("token") != token or task.get("expires", 0) <= now:
+        return None, None
+    count = task.get("failures", 0)+1
+    # Store no exception messages, file paths, credentials or prompts.
+    task.update(expires=0, failures=count, error=type(error).__name__,
+                retry_at=now + (60 if count == 1 else 300))
+    return state, None
+
+
+@contextmanager
+def heartbeat(store, index, token, seconds):
+    stop = threading.Event()
+
+    def extend():
+        store.update(lambda s: renew(s, index, token, seconds, time.time()))
+
+    def beat():
+        delay = seconds / 3
+        while not stop.wait(delay):
+            try:
+                extend()
+                delay = seconds / 3
+            except ValueError:
+                print("Lost lease. Publication will require current ownership.", flush=True)
+                return
+            except Exception:
+                print("Renewal unavailable. Retrying.", flush=True)
+                delay = min(30, seconds / 6)
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
 def finish(state, index, token, result, now):
     task = state["jobs"][index]
     if task.get("token") != token or task.get("expires", 0) <= now:
         raise ValueError("Lease expired or replaced. Ignoring stale result.")
+    return complete(state, task, result)
+
+
+def complete(state, task, result):
+    """Apply a result after either live ownership or recovery has been checked."""
     if task["kind"] in ("train", "adapt"):
         if task["parent"] != state.get("head"):
             raise ValueError("Checkpoint lineage changed")
@@ -60,6 +143,8 @@ def finish(state, index, token, result, now):
             state["jobs"].append(job("adapt", snapshot=task["snapshot"], parent=result["ref"]))
         state["head"] = result["ref"]
     task["result"] = result
+    task.pop("error", None)
+    task.pop("retry_at", None)
     del task["token"], task["expires"]
     return state, None
 
@@ -193,11 +278,63 @@ def execute(store, state, task, args):
     return dict(step=step, ref=ref), files
 
 
+def receipt(folder, index, task, result, files):
+    # Only complete, hashed outputs are eligible for upload recovery.
+    paths = {name: str(path.relative_to(folder)) for name, path in files.items()}
+    record = dict(index=index, token=task["token"], kind=task["kind"],
+                  parent=task["parent"], result=result, paths=paths)
+    tmp = folder/"publish.partial"
+    tmp.write_text(json.dumps(record, allow_nan=False))
+    tmp.replace(folder/"publish.json")
+
+
+def recover(store, folder):
+    folder = folder.resolve()
+    record = json.loads((folder/"publish.json").read_bytes())
+    index, token, result = record["index"], record["token"], record["result"]
+    ref = result["ref"]
+    prefix = "artifacts/" + safe(ref["id"]) + "/"
+    files = {}
+    for name, checksum in ref["files"].items():
+        key = prefix + safe(name)
+        path = (folder/record["paths"][key]).resolve()
+        if (not path.is_relative_to(folder) or path.name != name or not path.is_file()
+                or digest(path) != checksum):
+            raise ValueError("Missing or changed recovery file")
+        files[key] = path
+
+    def publish(state):
+        if not state or not 0 <= index < len(state["jobs"]):
+            raise ValueError("Wrong queue")
+        task = state["jobs"][index]
+        if "result" in task and task["result"] == result:
+            return None, "Already published"
+        now = time.time()
+        if (state.get("paused") or task.get("token") != token or task.get("expires", 0) > now
+                or task["kind"] != record["kind"] or task.get("parent") != record["parent"]
+                or task["kind"] not in ("train", "adapt")):
+            raise ValueError("Queue paused, job active, superseded or unrelated")
+        if task["kind"] == "train":
+            step, paths = checkpoint(files[prefix+"state.json"].parent, state)
+            if step != result["step"] or set(paths) != set(files.values()):
+                raise ValueError("Recovery checkpoint does not match the job")
+        elif set(ref["files"]) != {"learning.safetensors"}:
+            raise ValueError("Invalid adapter output")
+        # A concurrent replacement invalidates this queue revision and
+        # forces another ownership check before publication.
+        complete(state, task, result)
+        return state, "Recovered checkpoint"
+
+    return store.update(publish, files)
+
+
 def worker(store, args):
     for _ in range(args.limit):
         def take(state):
             if not state:
                 raise ValueError("Initialize the queue first")
+            if state.get("paused"):
+                return None, None
             if args.role == "adapt":
                 if (not args.snapshot or not args.bundle or state.get("bundle") != digest(args.bundle/"bundle.json")):
                     raise ValueError("Supply the matching bundle and snapshot")
@@ -214,16 +351,21 @@ def worker(store, args):
         index, task, state = leased
         print("Claimed", args.role, index, "until", task["expires"], flush=True)
         try:
-            result, files = execute(store, state, task, args)
+            with heartbeat(store, index, task["token"], args.lease*60):
+                result, files = execute(store, state, task, args)
+                if files:
+                    folder = args.work/task["token"]
+                    receipt(folder, index, task, result, files)
+                    print("Recovery folder", folder, flush=True)
+            # Stop heartbeat writes before publishing to avoid revision conflicts.
+            if files:
+                store.update(lambda s: renew(s, index, task["token"], args.lease*60, time.time()))
             store.update(lambda s: finish(s, index, task["token"], result, time.time()), files)
-        except Exception:
-            def release(s):
-                j = s["jobs"][index]
-                if j.get("token") != task["token"]:
-                    return None, None
-                j["expires"] = 0
-                return s, None
-            store.update(release)
+        except Exception as exc:
+            try:
+                store.update(lambda s: failed(s, index, task["token"], exc, time.time()))
+            except Exception:
+                print("Could not release job. Check status after lease expiry.", flush=True)
             raise
         print("Completed", index, json.dumps(result), flush=True)
 
@@ -243,6 +385,10 @@ def main():
     for p in (adapt, sub.add_parser("enqueue")):
         p.add_argument("--snapshot", type=Path, required=True)
     sub.add_parser("status")
+    sub.add_parser("pause")
+    sub.add_parser("resume")
+    sub.add_parser("retry").add_argument("index", type=int)
+    sub.add_parser("recover").add_argument("--folder", type=Path, required=True)
     fetch = sub.add_parser("fetch")
     fetch.add_argument("--out", type=Path, required=True)
     work = sub.add_parser("worker")
@@ -263,6 +409,10 @@ def main():
                 raise ValueError("Queue already exists")
             return initial, None
         store.update(create, files)
+    elif args.command == "recover":
+        print(recover(store, args.folder))
+    elif args.command in ("pause", "resume", "retry"):
+        store.update(lambda s: control(s, args.command, getattr(args, "index", None)))
     elif args.command == "enqueue":
         snapshot = digest(args.snapshot)
         store.update(lambda s: enqueue(s, snapshot))
@@ -283,10 +433,14 @@ def main():
             store.fetch(state["head"], args.out)
         else:
             print("Mode", state["mode"], "step", state.get("step"), "head", state.get("head", {}).get("id"))
+            now = time.time()
+            print("Claims", "paused" if state.get("paused") else "enabled")
             for i, j in enumerate(state["jobs"]):
-                status = "done" if "result" in j else "leased" if j.get("expires", 0) > time.time() else "waiting"
-                print(i, j["kind"], status, j["attempts"], j.get("owner", "-"),
-                      j.get("result", {}).get("loss_nats", ""))
+                phase = status(j, now)
+                until = j.get("expires") if phase == "leased" else j.get("retry_at") if phase == "cooldown" else None
+                wait = f"{math.ceil(until-now)}s" if until else ""
+                print(i, j["kind"], phase, wait, "attempts", j["attempts"], j.get("owner", "-"),
+                      j.get("error", ""), j.get("result", {}).get("loss_nats", ""))
 
 
 if __name__ == "__main__":
