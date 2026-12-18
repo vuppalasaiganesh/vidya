@@ -2,7 +2,9 @@
 import argparse
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -10,7 +12,7 @@ import time
 import uuid
 
 import torch
-from dialogue import Holdback, parse_calls, tool_specs
+from dialogue import Holdback, check as check_schema, parse_calls, tool_specs
 from inference import Engine, prompt_ids
 from artwork import Artist
 from feedback import record
@@ -79,8 +81,14 @@ def request_args(body, engine):
             or any(not isinstance(x, str) or not 0 < len(x) <= 64 for x in stops)):
         raise ValueError("stop takes up to four strings of 1-64 characters.")
     fmt = (body.get("response_format") or {"type": "text"})
-    if not isinstance(fmt, dict) or fmt.get("type") not in ("text", "json_object"):
-        raise ValueError("response_format supports text and json_object.")
+    if not isinstance(fmt, dict) or fmt.get("type") not in ("text", "json_object", "json_schema"):
+        raise ValueError("response_format supports text, json_object and json_schema.")
+    response_schema = None
+    if fmt["type"] == "json_schema":
+        js = fmt.get("json_schema")
+        if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+            raise ValueError("response_format json_schema requires json_schema.schema object.")
+        response_schema = js["schema"]
     tools = body.get("tools")
     specs = tool_specs(tools) if tools is not None else []
     choice = tool_choice(body.get("tool_choice"), specs)
@@ -92,7 +100,7 @@ def request_args(body, engine):
         prefill = '<tool_call>{"name":"'
     elif choice not in ("auto", "none"):
         prefill = '<tool_call>{"name":' + json.dumps(choice) + ',"arguments":'
-    elif fmt["type"] == "json_object":
+    elif fmt["type"] in ("json_object", "json_schema"):
         prefill = "{"
     template = dict(tools=tools if specs else None, choice=choice)
     ids = prompt_ids(body.get("messages"), engine.tok, **template)
@@ -103,7 +111,8 @@ def request_args(body, engine):
     extra = dict(specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
                  stops=stops, top_p=float(top_p), seed=seed,
                  usage=options.get("include_usage") is True,
-                 parallel=body.get("parallel_tool_calls", True))
+                 parallel=body.get("parallel_tool_calls", True),
+                 response_schema=response_schema)
     return ids, min(limit, room), temp, stream, extra
 
 
@@ -112,6 +121,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def local(self):
+        api_key = getattr(self.server, "api_key", None)
+        if api_key:
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:], api_key):
+                self.error("Invalid or missing Bearer token.", 401)
+                return False
+            return True
         hosts = {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
         host = self.headers.get("Host")
         if host not in hosts or self.headers.get("Origin", "http://"+host) != "http://"+host:
@@ -151,6 +167,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(dict(speech=bool(self.server.media.speech), vision=bool(self.server.media.vision)))
         elif self.path == "/library":
             self.reply({"items": self.server.library.items()})
+        elif self.path == "/health":
+            self.reply(dict(ok=True, model=engine.name, device=engine.device.type,
+                            busy=self.server.lock.locked()))
         elif self.path == "/v1/models":
             self.reply(dict(object="list", data=[dict(id=engine.name, object="model",
                 owned_by="vidya", created=0, precision=engine.mode, context=engine.cfg.context,
@@ -428,6 +447,12 @@ class Handler(BaseHTTPRequestHandler):
                                       choices=[], usage=usage))+"\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
             else:
+                if extra.get("response_schema") and not calls:
+                    try:
+                        parsed = json.loads(content)
+                        check_schema(parsed, extra["response_schema"], "response")
+                    except (ValueError, RecursionError) as exc:
+                        meta["vidya_schema_error"] = str(exc)
                 message = dict(role="assistant", content=content if (content or not calls) else None)
                 if calls:
                     message["tool_calls"] = calls
@@ -454,7 +479,10 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bundle", type=Path)
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (non-loopback requires --api-key)")
     p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--api-key", default=os.environ.get("VIDYA_API_KEY"),
+                   help="Optional Bearer token (or VIDYA_API_KEY env) for authenticated access")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--storage", type=Path, default=Path.home()/".local"/"share"/"vidya",
                    help="Private library directory outside the checkout")
@@ -472,7 +500,10 @@ if __name__ == "__main__":
     media = LocalMedia(args.speech_model, args.vision_model)
     torch.set_num_threads(1)
     engine = Engine(args.bundle, args.threads, args.device, args.dense_gpu)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    if args.host not in ("127.0.0.1", "localhost") and not args.api_key:
+        raise SystemExit("Binding to a non-loopback host requires --api-key or VIDYA_API_KEY.")
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        server.api_key = args.api_key
         server.online = args.web
         server.artist = Artist(args.art_model, engine.device)
         server.media = media

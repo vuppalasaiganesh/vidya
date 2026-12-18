@@ -236,5 +236,48 @@ class ServerChecks(unittest.TestCase):
         self.assertEqual(replies[6]["error"]["code"], -32700)
 
 
+    def test_health_auth_json_schema_and_mcp_write(self):
+        # /health endpoint works
+        with urllib.request.urlopen(self.base + "/health") as res:
+            health = json.loads(res.read())
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["model"], self.engine.name)
+
+        # response_format json_schema validates structured outputs
+        schema_fmt = dict(type="json_schema", json_schema=dict(
+            name="city_temp",
+            schema=dict(type="object", required=["city", "temp"], additionalProperties=False,
+                        properties=dict(city=dict(type="string"), temp=dict(type="integer")))))
+        self.engine.script = ['"city":"Pune","temp":31}']
+        good = self.post("/v1/chat/completions", self.chat(response_format=schema_fmt))
+        self.assertNotIn("vidya_schema_error", good)
+        self.assertEqual(json.loads(good["choices"][0]["message"]["content"]), dict(city="Pune", temp=31))
+
+        self.engine.script = ['"city":"Pune","temp":"warm"}']
+        bad = self.post("/v1/chat/completions", self.chat(response_format=schema_fmt))
+        self.assertIn("vidya_schema_error", bad)
+
+        # Optional Bearer token authentication on server + MCP opt-in write mode
+        self.server.api_key = "vidya-secret-token"
+        self.addCleanup(lambda: setattr(self.server, "api_key", None))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(self.base + "/v1/models")
+        self.assertEqual(ctx.exception.code, 401)
+
+        bridge = mcp_server.Bridge(self.server.server_port, timeout=10, token="vidya-secret-token", allow_write=True)
+        lines = [
+            dict(jsonrpc="2.0", id=1, method="tools/list"),
+            dict(jsonrpc="2.0", id=2, method="tools/call", params=dict(
+                name="vidya_save_note", arguments=dict(title="Release", text="All tests green."))),
+            dict(jsonrpc="2.0", id=3, method="tools/call", params=dict(name="vidya_health", arguments={})),
+        ]
+        out = io.StringIO()
+        mcp_server.serve(bridge, io.StringIO("\n".join(map(json.dumps, lines)) + "\n"), out)
+        replies = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(len(replies[0]["result"]["tools"]), 7)
+        self.assertFalse(replies[1]["result"]["isError"])
+        self.assertIn("Saved note", replies[1]["result"]["content"][0]["text"])
+        self.assertIn('"ok": true', replies[2]["result"]["content"][0]["text"])
+
 if __name__ == "__main__":
     unittest.main()

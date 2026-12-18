@@ -21,7 +21,6 @@ import urllib.error
 import urllib.request
 
 from dialogue import parse_calls, tool_specs
-from inference import prompt_ids
 
 # read: look only. network: fetch public pages. write: change files. exec: run programs.
 # control: operate apps or a browser. send: messages for other people. cloud: create or
@@ -67,6 +66,7 @@ class LocalBrain:
         self.label = label or getattr(engine, "name", "vidya")
 
     def complete(self, messages, tools, event):
+        from inference import prompt_ids
         specs = [t.spec() for t in tools]
         ids = prompt_ids(messages, self.engine.tok, tools=specs or None)
         room = self.engine.cfg.context - len(ids)

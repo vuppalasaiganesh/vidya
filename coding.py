@@ -173,6 +173,7 @@ class Workspace:
         if program == "git" and (len(argv) < 2 or argv[1] not in GIT_READ):
             raise ValueError(f"Only read-only git commands are allowed: {', '.join(sorted(GIT_READ))}.")
         env = {k: v for k, v in os.environ.items() if not SECRET.search(k)}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
             done = subprocess.run(argv, cwd=self.root, env=env, capture_output=True, text=True,
                                   timeout=self.timeout, stdin=subprocess.DEVNULL)

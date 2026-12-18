@@ -1,4 +1,5 @@
 CXX ?= c++
+PYTHON ?= python3
 ifeq ($(shell uname -s),Darwin)
 LIB = packed.dylib
 FLAGS = -dynamiclib
@@ -9,3 +10,14 @@ endif
 
 $(LIB): packed.cpp
 	$(CXX) -std=c++17 -O3 -fPIC -ffp-contract=fast $(FLAGS) $< -o $@
+
+.PHONY: test test-fast clean
+
+test: $(LIB)
+	$(PYTHON) -m unittest discover -s . -p "test_*.py" -v
+
+test-fast:
+	$(PYTHON) -m unittest test_remote_browser test_plugins test_safety -v
+
+clean:
+	rm -f packed.so packed.dylib

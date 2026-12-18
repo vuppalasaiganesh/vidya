@@ -3,15 +3,21 @@
     python assistant.py BUNDLE "Research the best way to host a static site on AWS, then set it up" \\
         --web --browser --allow-domain console.aws.amazon.com --aws --region us-east-1
 
-Switches (each adds a group of tools; at most 32 tools in total):
+    python assistant.py BUNDLE "Inspect the dashboard" \\
+        --remote-browser http://127.0.0.1:9222 --takeover-port 8788 --plugins plugins.json
+
+Switches (each adds a group of tools; default limit 32, configurable via --max-tools):
 
 | Switch | Tools | Risk |
 |---|---|---|
 | --web | web_search, read_page, wikipedia, arxiv, recall, save_note | network |
-| --browser | open_page, elements, click, type_into, confirm_click, hand_over | control, send |
+| --browser | local Playwright browser (open_page, elements, click, select_option, ...) | control, send |
+| --remote-browser URL | remote CDP/WebSocket browser + optional live --takeover-port UI | control, send |
+| --browser-docker | isolated Docker Chromium remote browser | control, send |
 | --gmail | gmail_search, gmail_read, gmail_draft, gmail_send | read, write, send |
 | --aws | aws_read, aws_help, aws_plan, aws_apply | read, cloud |
-| --mcp FILE | every tool from your MCP servers (GitHub, Slack, ...) | per tool |
+| --mcp FILE | every tool from your stdio or HTTP MCP servers (GitHub, Slack, ...) | per tool |
+| --plugins PATH | unified plugins/connectors manifest or folder with circuit breakers | per tool |
 | --code DIR / --sandbox | files, search, edit, run tests | write, exec |
 | --computer | observe and operate desktop apps | control |
 | --senses | see_image, watch_video, transcribe, speak, draw | read, write |
@@ -34,16 +40,38 @@ current state, prepare changes with aws_plan, and apply them one at a time. If s
 and suggest the next step. Keep the final answer short: what you did, what you found, what is left."""
 
 
-def build(args):
+def build(args, cleanups=None):
     tools, notes = [], None
+    cleanup_list = cleanups if cleanups is not None else []
     if args.web:
         import research
         notes = research.Notes(args.store)
         tools += research.tools(notes, args.task)
-    if args.browser:
+    remote_url = getattr(args, "remote_browser", None)
+    use_docker = getattr(args, "browser_docker", False)
+    takeover_port = getattr(args, "takeover_port", None)
+    if args.browser or remote_url or use_docker:
         from browser import Browser, PlaywrightBackend
-        b = Browser(PlaywrightBackend(headless=args.headless, profile=args.browser_profile), args.allow_domain,
-                    args.allow_private, hand_over=lambda reason: input(f"\n[Vidya needs you] {reason}\nPress Enter when done. "))
+        if remote_url or use_docker:
+            from remote_browser import DockerBrowserSession, RemotePlaywrightBackend, RemoteTakeoverBridge
+            if use_docker and not remote_url:
+                docker_session = DockerBrowserSession(image=getattr(args, "browser_image", DockerBrowserSession.DEFAULT_IMAGE))
+                remote_url = docker_session.start()
+                cleanup_list.append(docker_session.close)
+            backend = RemotePlaywrightBackend(remote_url, mode=getattr(args, "remote_browser_mode", "auto"))
+            cleanup_list.append(backend.close)
+            if takeover_port is not None:
+                bridge = RemoteTakeoverBridge(backend, port=takeover_port)
+                bridge.start()
+                cleanup_list.append(bridge.close)
+                hand_over = bridge.hand_over
+            else:
+                hand_over = lambda reason: input(f"\n[Vidya needs you] {reason}\nPress Enter when done. ")
+        else:
+            backend = PlaywrightBackend(headless=args.headless, profile=args.browser_profile)
+            cleanup_list.append(backend.close)
+            hand_over = lambda reason: input(f"\n[Vidya needs you] {reason}\nPress Enter when done. ")
+        b = Browser(backend, args.allow_domain, args.allow_private, hand_over=hand_over)
         tools += [t for t in b.tools() if not (args.web and t.name == "read_page_text")]
     if args.gmail:
         from gmail import Gmail, service
@@ -55,8 +83,16 @@ def build(args):
         tools += AWS(session, regions=args.region or ["us-east-1"]).tools()
     if args.mcp:
         from mcp_client import connect
-        found, _ = connect(args.mcp)
+        found, servers = connect(args.mcp)
+        cleanup_list.extend(s.close for s in servers)
         tools += found
+    plugins_path = getattr(args, "plugins", None)
+    if plugins_path:
+        from plugins import PluginRegistry
+        registry = PluginRegistry()
+        registry.load_path(plugins_path)
+        cleanup_list.append(registry.close)
+        tools += registry.tools()
     if args.code or args.sandbox:
         if args.sandbox:
             from sandbox import Sandbox
@@ -83,9 +119,10 @@ def build(args):
         tools = unique
     if not tools:
         raise SystemExit("Switch on at least one capability, e.g. --web.")
-    if len(tools) > 32:
-        raise SystemExit(f"{len(tools)} tools are switched on; the limit is 32. Use fewer switches or "
-                         "list only some MCP tools with \"tools\" in the MCP file.")
+    max_tools = min(64, max(1, int(getattr(args, "max_tools", 32))))
+    if len(tools) > max_tools:
+        raise SystemExit(f"{len(tools)} tools are switched on; the limit is {max_tools}. Use fewer switches, "
+                         "raise --max-tools, or list only some MCP tools with \"tools\" in the MCP file.")
     return tools
 
 
@@ -93,9 +130,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bundle", help="Export folder, or http://host:port of a running chat.py")
     p.add_argument("task")
-    for flag in ("web", "browser", "gmail", "aws", "sandbox", "computer", "senses", "headless", "allow_private"):
+    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "sandbox", "computer", "senses", "headless", "allow_private"):
         p.add_argument("--" + flag.replace("_", "-"), action="store_true")
-    p.add_argument("--mcp", type=Path, help="MCP servers JSON file")
+    p.add_argument("--remote-browser", help="Remote Chromium CDP or Playwright WebSocket URL")
+    p.add_argument("--remote-browser-mode", choices=["auto", "cdp", "ws"], default="auto")
+    p.add_argument("--browser-image", default="chromedp/headless-shell:latest", help="Docker image for --browser-docker")
+    p.add_argument("--takeover-port", type=int, default=None, help="Start live HTTP takeover UI on this port")
+    p.add_argument("--mcp", type=Path, help="MCP servers JSON file (stdio or HTTP)")
+    p.add_argument("--plugins", type=Path, help="Plugin manifest JSON file or folder of *.plugin.json files")
     p.add_argument("--code", type=Path, help="Project folder for coding tools")
     p.add_argument("--container", help="Container image for --sandbox commands, e.g. python:3.12-slim")
     p.add_argument("--allow-domain", action="append", default=[], help="Limit the browser to these sites")
@@ -108,6 +150,7 @@ def main():
     p.add_argument("--vision-model")
     p.add_argument("--store", type=Path, default=Path("~/.vidya/knowledge"))
     p.add_argument("--auto", default="", help="Pre-approve: write, exec, control, network")
+    p.add_argument("--max-tools", type=int, default=32, help="Maximum active tools (up to 64)")
     p.add_argument("--steps", type=int, default=40)
     p.add_argument("--minutes", type=float, default=60)
     p.add_argument("--log", type=Path, default=Path("~/.vidya/audit.jsonl"))
@@ -115,14 +158,22 @@ def main():
     refusal = screen(args.task)
     if refusal:
         raise SystemExit(refusal)
-    tools = build(args)
-    auto = tuple(a for a in args.auto.split(",") if a) + (("network",) if args.web else ())
-    policy = Guard(allow=("read", *auto), ask=terminal_ask, log=args.log.expanduser(), seconds=args.minutes * 60)
-    from research import brain_for
-    out = run(brain_for(args.bundle), SYSTEM, args.task, tools, policy, steps=args.steps, emit=printer)
-    print(f"\n{out['stopped']} after {out['steps']} steps.\n{out['answer']}")
-    if policy.flagged:
-        print(f"\nNote: {len(policy.flagged)} possible prompt injection(s) were flagged; see {args.log}.")
+    cleanups = []
+    try:
+        tools = build(args, cleanups=cleanups)
+        auto = tuple(a for a in args.auto.split(",") if a) + (("network",) if args.web else ())
+        policy = Guard(allow=("read", *auto), ask=terminal_ask, log=args.log.expanduser(), seconds=args.minutes * 60)
+        from research import brain_for
+        out = run(brain_for(args.bundle), SYSTEM, args.task, tools, policy, steps=args.steps, emit=printer)
+        print(f"\n{out['stopped']} after {out['steps']} steps.\n{out['answer']}")
+        if policy.flagged:
+            print(f"\nNote: {len(policy.flagged)} possible prompt injection(s) were flagged; see {args.log}.")
+    finally:
+        for fn in reversed(cleanups):
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

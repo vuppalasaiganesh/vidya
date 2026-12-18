@@ -1,21 +1,24 @@
 """Model Context Protocol server exposing a running Vidya chat server to agents.
 
-Runs over stdio with only the standard library. It forwards to the loopback
-HTTP server started by chat.py, so the model is loaded once. Register it in
-an MCP client, for example Claude Code:
+Runs over stdio with only the standard library. It forwards to the HTTP server
+started by chat.py, so the model is loaded once. Register it in an MCP client,
+for example Claude Code:
 
     claude mcp add vidya -- python /path/to/vidya/mcp_server.py --port 8766
 
-Every tool is read-only: nothing here saves, edits or deletes library items.
+By default every tool is read-only. Pass --allow-write to also expose
+`vidya_save_note` and `vidya_health`.
 """
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 READ_ONLY = dict(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+WRITE_LOCAL = dict(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
 TOOLS = [
     dict(name="vidya_chat",
@@ -52,17 +55,40 @@ TOOLS = [
          inputSchema=dict(type="object", properties={}), annotations=READ_ONLY),
 ]
 
+EXTENDED_TOOLS = [
+    dict(name="vidya_save_note",
+         description="Save a short note to the user's local Vidya memory library.",
+         inputSchema=dict(type="object", required=["title", "text"], properties=dict(
+             title=dict(type="string", description="Note title"),
+             text=dict(type="string", description="Note body"))),
+         annotations=WRITE_LOCAL),
+    dict(name="vidya_health",
+         description="Check the health and availability of the running Vidya server.",
+         inputSchema=dict(type="object", properties={}), annotations=READ_ONLY),
+]
+
 
 class Bridge:
-    def __init__(self, port, timeout=600):
-        self.base = f"http://127.0.0.1:{port}"
+    def __init__(self, port, timeout=600, host="127.0.0.1", token=None, allow_write=False):
+        self.base = f"http://{host}:{port}"
         self.timeout = timeout
+        self.token = token if token is not None else os.environ.get("VIDYA_API_KEY")
+        self.allow_write = bool(allow_write)
         self._model = None
+
+    def active_tools(self):
+        return TOOLS + (EXTENDED_TOOLS if self.allow_write else [])
+
+    def _headers(self):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
 
     def http(self, path, body=None):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method="GET" if body is None else "POST",
-                                     headers={"Content-Type": "application/json"})
+                                     headers=self._headers())
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as res:
                 return json.loads(res.read())
@@ -77,7 +103,7 @@ class Bridge:
 
     def stream(self, path, body):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
+                                     headers=self._headers())
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as res:
                 return [json.loads(line) for line in res if line.strip()]
@@ -98,6 +124,13 @@ class Bridge:
     def call(self, name, args):
         if name == "vidya_status":
             return json.dumps(self.http("/v1/models")["data"][0], indent=2)
+        if name == "vidya_health":
+            return json.dumps(self.http("/health"), indent=2)
+        if name == "vidya_save_note":
+            if not self.allow_write:
+                raise RuntimeError("vidya_save_note requires --allow-write.")
+            out = self.http("/library/save", dict(kind="memory", title=args["title"], text=args["text"]))
+            return f"Saved note {args['title']!r} (id={out.get('id')})."
         if name == "vidya_code_explore":
             events = self.stream("/agents/run", dict(mode="code", task=args["question"], read_only=True,
                                                      steps=args.get("steps", 12)))
@@ -134,8 +167,8 @@ class Bridge:
         raise KeyError(name)
 
 
-def validate(name, args):
-    tool = next((t for t in TOOLS if t["name"] == name), None)
+def validate(name, args, tools=TOOLS):
+    tool = next((t for t in tools if t["name"] == name), None)
     if tool is None:
         raise KeyError(name)
     if not isinstance(args, dict):
@@ -164,21 +197,22 @@ def handle(msg, bridge):
         return None
     def ok(result):
         return dict(jsonrpc="2.0", id=ident, result=result)
+    tools = bridge.active_tools() if hasattr(bridge, "active_tools") else TOOLS
     if method == "initialize":
         asked = (msg.get("params") or {}).get("protocolVersion")
         return ok(dict(protocolVersion=asked if asked in PROTOCOLS else PROTOCOLS[0],
                        capabilities=dict(tools=dict(listChanged=False)),
-                       serverInfo=dict(name="vidya", version="1.0.0"),
-                       instructions="Tools reach the user's local Vidya model and private library."))
+                       serverInfo=dict(name="vidya", version="1.1.0"),
+                       instructions="Tools reach the user's Vidya model and private library."))
     if method == "ping":
         return ok({})
     if method == "tools/list":
-        return ok(dict(tools=TOOLS))
+        return ok(dict(tools=tools))
     if method == "tools/call":
         params = msg.get("params") or {}
         name, args = params.get("name"), params.get("arguments") or {}
         try:
-            validate(name, args)
+            validate(name, args, tools=tools)
         except KeyError:
             return dict(jsonrpc="2.0", id=ident, error=dict(code=-32602, message=f"Unknown tool {name}"))
         except ValueError as exc:
@@ -207,7 +241,10 @@ def serve(bridge, stdin=sys.stdin, stdout=sys.stdout):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--host", default="127.0.0.1", help="Host of the running chat.py server")
     p.add_argument("--port", type=int, default=8766, help="Port of the running chat.py server")
+    p.add_argument("--token", default=None, help="Bearer token for chat.py (or VIDYA_API_KEY env)")
+    p.add_argument("--allow-write", action="store_true", help="Expose vidya_save_note and vidya_health")
     p.add_argument("--timeout", type=int, default=600, help="Seconds to wait for a generation")
     a = p.parse_args()
-    serve(Bridge(a.port, a.timeout))
+    serve(Bridge(a.port, a.timeout, host=a.host, token=a.token, allow_write=a.allow_write))
