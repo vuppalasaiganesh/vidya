@@ -60,6 +60,29 @@ class OpenWeightChecks(unittest.TestCase):
                          sum(lo.a.numel() + lo.b.numel() for lo in layers.values()))
         with torch.no_grad():  # zero-initialized B keeps the model unchanged
             self.assertLess((net(ids)[0, :, :n] - ref(ids).logits[0]).abs().max().item(), 1e-4)
+        # Train the adapter a little, export to the Hugging Face layout, reload with transformers.
+        row = dict(messages=[dict(role="user", content="hello there"), dict(role="assistant", content="hi, how can I help?")])
+        (tmp / "d.jsonl").write_text("\n".join(json.dumps(row) for _ in range(4)))
+        ow.adapt(types.SimpleNamespace(weights=tmp / "w", profile="tiny", train=tmp / "d.jsonl", valid=tmp / "d.jsonl",
+                 run=tmp / "run", four_bit=False, rank=4, alpha=8, lr=2e-2, steps=6, warmup=1, batch=2, accumulate=1,
+                 context=64, eval_every=6, eval_rows=1, seed=1, stop_after_minutes=0))
+        adapter = tmp / "run/step-000006"
+        ow.export_hf(types.SimpleNamespace(weights=tmp / "w", profile="tiny", adapter=adapter, out=tmp / "hf",
+                                           shard_gb=0.0001, allow_untuned=False))
+        merged = Qwen3ForCausalLM.from_pretrained(tmp / "hf", torch_dtype=torch.float32).eval()
+        tuned, _, _ = ow.load_model(tmp / "w", "tiny", "cpu", torch.float32)
+        ow.load_adapter(adapter, ow.inject(tuned, 4, 8))
+        with torch.no_grad():
+            a, b = merged(ids).logits[0], tuned.eval()(ids)[0]
+        self.assertLess((a - b).abs().max().item(), 0.05)  # bfloat16 storage
+        self.assertGreater(len(list((tmp / "hf").glob("model-*.safetensors"))), 1)
+        from transformers import PreTrainedTokenizerFast
+        from dialogue import encode_turns, turns
+        hf_tok = PreTrainedTokenizerFast.from_pretrained(tmp / "hf")
+        convo = [dict(role="system", content="Be brief."), dict(role="user", content="hello there")]
+        rendered = hf_tok.apply_chat_template(convo, add_generation_prompt=True, tokenize=False)
+        expected = "".join(f"{r}\n{t}<eos>" for r, t in turns(convo, final="prompt")) + "assistant\n"
+        self.assertEqual(rendered, expected)
 
 
 class PipelineChecks(unittest.TestCase):
@@ -234,6 +257,36 @@ class EvolveChecks(unittest.TestCase):
         self.assertTrue(trace["messages"][0]["content"].startswith(CHARTER))
         kinds = {next(iter(safety_data.generate(1, seed=i)))["messages"][-1]["content"][:12] for i in range(40)}
         self.assertGreater(len(kinds), 3)
+
+
+class DataQualityChecks(unittest.TestCase):
+    @unittest.skipUnless((Path.home() / ".cache/vidya-bench/gsm8k.jsonl").exists(), "needs benchmarks.py fetch")
+    def test_decontamination_and_duplicates(self):
+        from decontaminate import Filter, Index
+        question = json.loads(open(Path.home() / ".cache/vidya-bench/gsm8k.jsonl").readline())["question"]
+        keep = Filter(Index())
+        rows = [{"text": "A long ordinary paragraph about gardening, soil, water and sunlight in spring."},
+                {"text": "a long ordinary   paragraph about gardening, soil, water and sunlight in spring."},
+                {"messages": [dict(role="user", content="Solve: " + question), dict(role="assistant", content="ok")]}]
+        self.assertEqual([keep(r) for r in rows], [True, False, False])
+        self.assertEqual(keep.counts, dict(kept=1, contaminated=1, duplicate=1))
+
+
+class LongContextChecks(unittest.TestCase):
+    def test_needle_is_placed_and_scored(self):
+        import longcontext
+        import random
+        question, code = longcontext.case(random.Random(1), 500, 0.5)
+        self.assertIn(code, question)
+        self.assertGreater(len(question), 1500)
+
+        class Reader:  # finds the code by reading the whole prompt
+            def complete(self, messages, tools, event):
+                import re
+                text = messages[-1]["content"]
+                key = re.search(r"project (\w+)\?", text).group(1)
+                return re.search(rf"project {key} is (\d+)", text).group(1), [], []
+        self.assertEqual(longcontext.evaluate(Reader(), [300], [0, 0.5, 1], repeats=1)["score"], 1.0)
 
 
 class SandboxChecks(unittest.TestCase):

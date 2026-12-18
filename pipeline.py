@@ -159,7 +159,7 @@ def fitter(tokenizer, context):
 
 def shared_data(p, w, args, tokenizer=None, context=None):
     """Chat, tool-use and safety dialogues used by both tracks."""
-    p.stage("benchmarks", [PY, "benchmarks.py", "fetch"])
+    p.stage("benchmarks", [PY, "benchmarks.py", "fetch"])  # skipped when grow already fetched them
     p.stage("chat_data", [PY, "recipes/open_data.py", "sft", "--out", w / "chat", "--examples", args.chat],
             [w / "chat/train.jsonl"])
     p.stage("tool_traces", [PY, "recipes/tool_traces.py", "--out", w / "traces", "--count", args.traces],
@@ -175,7 +175,10 @@ def shared_data(p, w, args, tokenizer=None, context=None):
                 path = w / name / f"{split}.jsonl"
                 if path.exists():
                     sources[path] = 10**9
-        return mix(sources, w / "mixed", fits=fitter(tokenizer, context) if tokenizer else None)
+        from decontaminate import Filter
+        clean, fits = Filter(), fitter(tokenizer, context) if tokenizer else None
+        counts = mix(sources, w / "mixed", fits=lambda item: (fits is None or fits(item)) and clean(item))
+        return dict(counts, **{k: v for k, v in clean.counts.items() if k != "kept"})
     p.stage("mix", mixed, [w / "mixed/train.jsonl"])
 
 
@@ -187,7 +190,17 @@ def grow(args):
     p = Pipeline(w, args.dry_run)
     p.stage("open_data", [PY, "recipes/open_data.py", "pretrain", "--out", w / "open", "--tokens", args.tokens],
             [w / "open/web.jsonl"])
-    p.stage("prepare", [PY, "prepare.py", w / "open/web.jsonl", w / "open/code.jsonl", w / "open/math.jsonl",
+    p.stage("benchmarks", [PY, "benchmarks.py", "fetch"])
+
+    def decontaminate():
+        """Drop documents that overlap benchmark test questions, and exact duplicates."""
+        from decontaminate import Filter, Index, clean_file
+        index = Index()
+        return {name: clean_file(w / f"open/{name}.jsonl", w / f"open/{name}.clean.jsonl", Filter(index))
+                for name in ("web", "code", "math")}
+    p.stage("decontaminate", decontaminate, [w / "open/math.clean.jsonl"])
+    p.stage("prepare", [PY, "prepare.py", w / "open/web.clean.jsonl", w / "open/code.clean.jsonl",
+                        w / "open/math.clean.jsonl",
                         "--profile", args.profile, "--out", w / "data", "--scratch", w,
                         "--provenance", "FineWeb-Edu (ODC-By), permissive GitHub code, OpenWebMath (ODC-By)"],
             [w / "data/manifest.json"])

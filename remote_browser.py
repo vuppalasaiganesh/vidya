@@ -262,9 +262,9 @@ class RemoteTakeoverBridge:
     def __init__(self, backend, host="127.0.0.1", port=0, token=None):
         self.backend = backend
         self.host = host
-        if host not in ("127.0.0.1", "localhost") and not token:
-            token = secrets.token_urlsafe(24)
-        self.token = token
+        # Always require a token: without one, any web page open on this machine could
+        # send requests to localhost and drive the browser Vidya controls.
+        self.token = token or secrets.token_urlsafe(24)
         self._lock = threading.Lock()
         self._waiting = False
         self._reason = ""
@@ -276,7 +276,7 @@ class RemoteTakeoverBridge:
     @property
     def url(self):
         base = f"http://{self.host}:{self.port}/"
-        return f"{base}?token={self.token}" if self.token else base
+        return f"{base}?token={self.token}"
 
     def start(self):
         bridge = self
@@ -285,16 +285,19 @@ class RemoteTakeoverBridge:
             def log_message(self, *args):
                 pass
 
-            def _authorized(self):
-                if not bridge.token:
-                    return True
+            def _authorized(self, header_only=False):
+                # Reject other host names so DNS rebinding cannot reach this server.
+                host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+                if host not in {bridge.host.lower(), "127.0.0.1", "localhost", "::1"}:
+                    self.send_error(403, "Unexpected Host header.")
+                    return False
                 auth = self.headers.get("Authorization", "")
-                if auth == f"Bearer {bridge.token}":
+                if secrets.compare_digest(auth.encode(), f"Bearer {bridge.token}".encode()):
                     return True
-                query = urlsplit(self.path).query
-                for part in query.split("&"):
-                    if part == f"token={bridge.token}":
-                        return True
+                if not header_only:  # the page and its screenshots load with ?token=
+                    for part in urlsplit(self.path).query.split("&"):
+                        if secrets.compare_digest(part.encode(), f"token={bridge.token}".encode()):
+                            return True
                 self.send_error(403, "Invalid or missing takeover token.")
                 return False
 
@@ -325,8 +328,12 @@ class RemoteTakeoverBridge:
                 self.send_error(404)
 
             def do_POST(self):
-                if not self._authorized():
+                # Header token plus a JSON content type: browsers cannot send either cross-site
+                # without a CORS preflight, which this server never approves.
+                if not self._authorized(header_only=True):
                     return
+                if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                    return self._send(415, "application/json", b'{"error":"Use application/json."}')
                 route = urlsplit(self.path).path
                 try:
                     length = int(self.headers.get("Content-Length", "0"))

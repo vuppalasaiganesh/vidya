@@ -19,6 +19,9 @@ Everything runs on your own machine. Install what you need from `requirements-as
 | **Video** | Understands videos from sampled frames plus the speech in them | same, needs ffmpeg |
 | **Speech** | Turns speech into text, and text into speech (Kokoro, or the system voice) | `--speech-model DIR`, speak tool |
 | **Image generation** | Stable Diffusion with its safety checker, or FLUX.1-schnell. Prompts are screened and images are labeled as AI-generated | `--senses`, draw tool |
+| **Run in Ollama / LM Studio** | Exports merged weights in Hugging Face format with a chat template and an Ollama Modelfile, ready for GGUF conversion | `python open_weights.py export-hf --weights W --profile qwen3-8b --adapter A --out DIR` |
+| **Honest benchmarks** | Removes training text that overlaps benchmark questions, and exact duplicates | `python decontaminate.py IN OUT` (automatic in `pipeline.py`) |
+| **Long-context check** | Hides a fact deep in a long text and asks for it, to show whether the long window is really used | `python longcontext.py BUNDLE` |
 | **Self-improvement** | Proposes code changes and compares new model versions; you accept or reject | `evolve.py propose\|review\|accept\|compare` |
 | **Safety** | Approvals, hard limits, injection flags, budgets, kill switch, tamper-evident audit | see [SAFETY.md](SAFETY.md) |
 

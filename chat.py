@@ -235,7 +235,8 @@ class Handler(BaseHTTPRequestHandler):
     def agent_run(self, body):
         """Stream one agent run as NDJSON events. Writes, commands and screen control wait
         for POST /agents/approve unless the request lists them in auto (control never)."""
-        from agents import LocalBrain, Policy
+        from agents import LocalBrain
+        from safety import Guard, screen
         mode, task = body.get("mode"), body.get("task")
         auto, steps = body.get("auto", []), body.get("steps", 24)
         test, read_only = body.get("test"), body.get("read_only", False)
@@ -245,6 +246,9 @@ class Handler(BaseHTTPRequestHandler):
                 or (test is not None and not isinstance(test, str))):
             return self.error("Send mode code|team|computer, task (1-4000 chars), optional test, "
                               "steps 1-60 and auto drawn from write, exec.")
+        refusal = screen(task)
+        if refusal:
+            return self.error(refusal, 403)
         if mode in ("code", "team") and self.server.workspace is None:
             return self.error("Start chat.py with --workspace PROJECT to enable coding agents.", 403)
         if mode == "computer" and not self.server.computer:
@@ -269,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
             self.headers_for(200, "application/x-ndjson")
             emit(dict(type="start", mode=mode))
             brain = LocalBrain(self.server.engine)
-            policy = Policy(allow=("read", *auto), ask=ask, log=self.server.audit)
+            policy = Guard(allow=("read", *auto), ask=ask, log=self.server.audit)
             if read_only and mode != "code":
                 raise ValueError("read_only applies to mode code.")
             if mode == "computer":

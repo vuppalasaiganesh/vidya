@@ -92,7 +92,7 @@ def cmd_plugins(args):
 
 
 def cmd_workflow(args):
-    from agents import Policy
+    from safety import Guard
     from workflows import Workflow
     wf = Workflow.from_file(args.file)
     inputs = {}
@@ -111,7 +111,7 @@ def cmd_workflow(args):
         reg = PluginRegistry()
         reg.load_path(args.plugins)
         tools += reg.tools()
-    policy = Policy(allow=("read", "network"))
+    policy = Guard(allow=("read", "network"))  # anything else is refused: no one is here to approve
     out = wf.run(tools, policy=policy, inputs=inputs, checkpoint=args.checkpoint)
     print(json.dumps(out, indent=2, default=str))
     return 0 if out["ok"] else 1

@@ -320,24 +320,125 @@ def adapt(args):
             break
 
 
+def adapter_deltas(adapter, profile, allow_untuned=False):
+    """{vidya weight name: (A, B, scale)} from a saved adapter, and its metadata."""
+    from safetensors.torch import load_file
+    if not adapter:
+        if not allow_untuned:
+            raise SystemExit("Give --adapter. Untuned base weights do not speak the Vidya dialogue format.")
+        return {}, None
+    meta = json.loads((adapter / "adapter.json").read_text())
+    if meta["plan"]["profile"] != profile:
+        raise SystemExit("The adapter was trained for a different profile.")
+    state = load_file(str(adapter / "adapter.safetensors"))
+    scale = meta["plan"]["alpha"] / meta["plan"]["rank"]
+    return {key + ".weight": (state[key + ".a"], state[key + ".b"], scale)
+            for key in {k.rsplit(".", 1)[0] for k in state}}, meta
+
+
+def hf_parts(name, weight, cfg):
+    """Split a Vidya tensor back into Hugging Face Qwen3 tensors."""
+    if name == "tokens.weight":
+        return {"model.embed_tokens.weight": weight}
+    if name == "head.weight":
+        return {"lm_head.weight": weight}
+    if name == "norm.weight":
+        return {"model.norm.weight": weight}
+    _, i, rest = name.split(".", 2)
+    p = f"model.layers.{i}."
+    kv = cfg.kv_heads * (cfg.width // cfg.heads)
+    if rest == "qkv.weight":
+        q, k, v = weight.split((cfg.width, kv, kv))
+        return {p + "self_attn.q_proj.weight": q, p + "self_attn.k_proj.weight": k, p + "self_attn.v_proj.weight": v}
+    if rest == "up.weight":
+        gate, up = weight.chunk(2)
+        return {p + "mlp.gate_proj.weight": gate, p + "mlp.up_proj.weight": up}
+    simple = {"out.weight": "self_attn.o_proj.weight", "down.weight": "mlp.down_proj.weight",
+              "norm1.weight": "input_layernorm.weight", "norm2.weight": "post_attention_layernorm.weight",
+              "q_norm.weight": "self_attn.q_norm.weight", "k_norm.weight": "self_attn.k_norm.weight"}
+    return {p + simple[rest]: weight}
+
+
+# Plain-chat rendering of vidya-dialogue-v1 for other runtimes. Tool calling needs chat.py,
+# which renders tool definitions exactly as in training.
+CHAT_TEMPLATE = ("{%- for m in messages -%}{{ m['role'] }}\n{{ m['content'] | trim }}<eos>{%- endfor -%}"
+                 "{%- if add_generation_prompt %}assistant\n{% endif -%}")
+OLLAMA_TEMPLATE = ('{{- range .Messages }}{{ .Role }}\n{{ .Content }}<eos>{{ end }}assistant\n')
+
+
+@torch.no_grad()
+def export_hf(args):
+    """Merged weights in the Hugging Face Qwen3 layout, ready for llama.cpp, Ollama or vLLM."""
+    from safetensors.torch import save_file
+    cfg = hf_config(args.weights, args.profile)
+    tok, eos, im_end = vidya_tokenizer(args.weights, cfg)
+    source = Weights(args.weights, cfg, im_end)
+    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned)
+    out = args.out
+    if out.exists():
+        raise FileExistsError(out)
+    stage = out.with_name(out.name + ".partial")
+    stage.mkdir(parents=True)
+    with torch.device("meta"):
+        names = list(Vidya(cfg).state_dict())
+    shard, size, index, number = {}, 0, {}, 1
+    limit = int(args.shard_gb * 2**30)
+
+    def flush():
+        nonlocal shard, size, number
+        if shard:
+            file = f"model-{number:05d}.safetensors"
+            save_file(shard, str(stage / file), metadata={"format": "pt"})
+            index.update({k: file for k in shard})
+            shard, size, number = {}, 0, number + 1
+    for name in names:
+        weight = source.get(name).float()
+        if name in deltas:
+            a, b, scale = deltas[name]
+            weight += scale * (b @ a)
+        for key, part in hf_parts(name, weight, cfg).items():
+            part = part.to(torch.bfloat16).contiguous()
+            if size + part.numel() * 2 > limit:
+                flush()
+            shard[key] = part
+            size += part.numel() * 2
+    flush()
+    total = sum((stage / f).stat().st_size for f in set(index.values()))
+    (stage / "model.safetensors.index.json").write_text(json.dumps(
+        dict(metadata=dict(total_size=total), weight_map=index), indent=2))
+    config = json.loads((args.weights / "config.json").read_text())
+    config.update(vocab_size=cfg.vocab, eos_token_id=eos, torch_dtype="bfloat16")
+    (stage / "config.json").write_text(json.dumps(config, indent=2))
+    (stage / "generation_config.json").write_text(json.dumps(dict(eos_token_id=eos, do_sample=True,
+                                                                  temperature=0.7, top_p=0.9), indent=2))
+    tok.save(str(stage / "tokenizer.json"))
+    (stage / "tokenizer_config.json").write_text(json.dumps(dict(
+        tokenizer_class="PreTrainedTokenizerFast", eos_token="<eos>", pad_token="<|endoftext|>",
+        bos_token=None, add_bos_token=False, chat_template=CHAT_TEMPLATE, model_max_length=cfg.context), indent=2))
+    (stage / "Modelfile").write_text(f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n'
+                                     'PARAMETER stop "<eos>"\nPARAMETER temperature 0.7\n'
+                                     'SYSTEM "You are Vidya, a helpful AI assistant."\n')
+    for extra in ("LICENSE", "NOTICE"):
+        if (args.weights / extra).exists():
+            shutil.copy(args.weights / extra, stage / f"BASE_{extra}")
+    (stage / "README.md").write_text(
+        f"# Vidya ({args.profile})\n\nMerged from {args.weights.name}"
+        f"{' with adapter step ' + str(meta['step']) if meta else ''}. A derivative of Qwen3 (Apache-2.0); "
+        "see BASE_LICENSE.\n\nRun in Ollama:\n\n```sh\npython llama.cpp/convert_hf_to_gguf.py . --outfile vidya-f16.gguf\n"
+        "llama.cpp/build/bin/llama-quantize vidya-f16.gguf vidya.gguf Q4_K_M\nollama create vidya -f Modelfile\n"
+        "ollama run vidya\n```\n\nPlain chat works everywhere; tool calling uses Vidya's chat.py server.\n")
+    stage.rename(out)
+    print(f"Wrote {out}. See {out / 'README.md'} for Ollama and llama.cpp steps.")
+
+
 @torch.no_grad()
 def export(args):
     from export import FORMAT, pack
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
     cfg = hf_config(args.weights, args.profile)
     tok, _, im_end = vidya_tokenizer(args.weights, cfg)
     source = Weights(args.weights, cfg, im_end)
-    deltas, meta = {}, None
-    if args.adapter:
-        meta = json.loads((args.adapter / "adapter.json").read_text())
-        if meta["plan"]["profile"] != args.profile:
-            raise SystemExit("The adapter was trained for a different profile.")
-        state = load_file(str(args.adapter / "adapter.safetensors"))
-        scale = meta["plan"]["alpha"] / meta["plan"]["rank"]
-        for key in {k.rsplit(".", 1)[0] for k in state}:
-            deltas[key + ".weight"] = (state[key + ".a"], state[key + ".b"], scale)
-    elif not args.allow_untuned:
-        raise SystemExit("Give --adapter. Untuned base weights do not speak the Vidya dialogue format.")
+    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned)
     out = args.out
     if out.exists():
         raise FileExistsError(out)
@@ -373,7 +474,7 @@ def export(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
-    for name in ("check", "adapt", "export"):
+    for name in ("check", "adapt", "export", "export-hf"):
         s = sub.add_parser(name)
         s.add_argument("--weights", type=Path, required=True, help="Downloaded Hugging Face model folder")
         s.add_argument("--profile", choices=sorted(OPEN), required=True)
@@ -399,6 +500,11 @@ def main():
     e.add_argument("--out", type=Path, required=True)
     e.add_argument("--precision", choices=("int4", "int8"), default="int4")
     e.add_argument("--allow-untuned", action="store_true")
+    h = sub.choices["export-hf"]
+    h.add_argument("--adapter", type=Path)
+    h.add_argument("--out", type=Path, required=True)
+    h.add_argument("--shard-gb", type=float, default=4.0)
+    h.add_argument("--allow-untuned", action="store_true")
     args = p.parse_args()
     args.weights = args.weights.expanduser()
     if args.command == "check":
@@ -408,6 +514,8 @@ def main():
     elif args.command == "adapt":
         args.run = args.run.expanduser()
         adapt(args)
+    elif args.command == "export-hf":
+        export_hf(args)
     else:
         export(args)
 

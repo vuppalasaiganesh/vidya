@@ -50,6 +50,14 @@ class Workspace:
             raise ValueError(f"{name} does not exist.")
         return full
 
+    def writable(self, name, exists=True):
+        """path() for changes: Vidya's own guard files are never edited by an agent."""
+        full = self.path(name, exists)
+        from safety import GUARD_FILES
+        if full in GUARD_FILES:
+            raise ValueError(f"{name} is one of Vidya's guard files; only a person may change it.")
+        return full
+
     def rel(self, full):
         return full.relative_to(self.root).as_posix()
 
@@ -135,7 +143,7 @@ class Workspace:
             self.originals[key] = self.text(full) if full.exists() else None
 
     def write_file(self, path, content):
-        full = self.path(path, exists=False)
+        full = self.writable(path, exists=False)
         if full.is_dir():
             raise ValueError(f"{path} is a folder.")
         if len(content) > MAX_FILE:
@@ -146,7 +154,7 @@ class Workspace:
         return f"Wrote {self.rel(full)} ({len(content.splitlines())} lines)."
 
     def edit_file(self, path, old, new):
-        full = self.path(path)
+        full = self.writable(path)
         text = self.text(full)
         count = text.count(old) if old else 0
         if count != 1:
