@@ -443,9 +443,9 @@ class Computer:
         self.brain, self.policy = brain, policy
         self.controls = Controls(device, apps, describe)
 
-    def solve(self, task, steps=30, event=None, emit=None):
+    def solve(self, task, steps=30, event=None, emit=None, plan=False):
         self.controls.observed, self.controls.last = None, []
         self.controls.halt = event = event or threading.Event()
         apps = self.controls.apps
         system = OPERATOR.format(apps=f"\nYou may only use these apps: {', '.join(sorted(apps))}." if apps else "")
-        return run(self.brain, system, task, self.controls.tools(), self.policy, event, steps, emit)
+        return run(self.brain, system, task, self.controls.tools(), self.policy, event, steps, emit, plan=plan)

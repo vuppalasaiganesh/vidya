@@ -10,6 +10,7 @@ const modeHelp = {
 $('taskMode').onchange = () => {
   const mode = $('taskMode').value;
   $('taskHelp').textContent = modeHelp[mode];
+  $('taskPlanLabel').hidden=mode==='team';
   $('taskCheckLabel').hidden = !['team','code'].includes(mode);
 };
 $('tasks').onclick = () => {
@@ -21,7 +22,7 @@ $('tasks').onclick = () => {
 $('taskClose').onclick = () => $('taskPanel').close();
 $('taskPanel').oncancel = e => { if (taskRun) e.preventDefault(); };
 function lockTask(on) {
-  for (const key of ['taskMode','taskGoal','taskCheck','taskStart','taskClose']) $(key).disabled=on;
+  for (const key of ['taskMode','taskGoal','taskPlan','taskCheck','taskStart','taskClose']) $(key).disabled=on;
   $('taskStop').disabled=!on;
   $('requestBox').hidden=true;
 }
@@ -94,7 +95,7 @@ $('taskStart').onclick=async()=>{
   if (!task || taskRun) return;
   const mode=$('taskMode').value;
   const run=taskRun={mode};
-  const body={mode:mode==='inspect'?'code':mode,read_only:mode==='inspect',task};
+  const body={mode:mode==='inspect'?'code':mode,read_only:mode==='inspect',plan:mode!=='team' && $('taskPlan').checked,task};
   if (['code','team'].includes(mode) && $('taskCheck').value.trim()) body.test=$('taskCheck').value.trim();
   $('taskToChat').disabled=true;
   lockTask(true);

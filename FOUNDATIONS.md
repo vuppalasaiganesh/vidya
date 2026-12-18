@@ -73,7 +73,7 @@ checkpoint. Each JSONL row references files below the row file's directory.
 {"frames":["first.png","last.png"],"audio":"clip.wav","question":"What changed?","answer":"The bell rang and the door opened."}
 ```
 
-Use one to four ordered stills, mono 16 kHz 16-bit PCM WAV (0.1–10 s),
+For the original adapter use one to four ordered stills, mono 16 kHz 16-bit PCM WAV (0.1–10 s),
 or both. Supply your own paired data. Question rows may omit the answer.
 
 ```sh
@@ -87,6 +87,8 @@ projection for one pass. It consumes up to 96 context positions. Use
 a small profile first. The full 8B decoder alone needs roughly 32 GB
 in FP32, plus training memory. Native media answers require the adapter
 CLI. The packed chat engine does not load this adapter.
+
+For 16 frames, audio alignment, question conditioning and object tracking, see [the timeline adapter](TIMELINE.md).
 
 ## Existing companion tools
 

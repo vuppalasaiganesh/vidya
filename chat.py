@@ -323,7 +323,8 @@ class Handler(BaseHTTPRequestHandler):
         mode, task = body.get("mode"), body.get("task")
         auto, steps = body.get("auto", []), body.get("steps", 24)
         test, read_only = body.get("test"), body.get("read_only", False)
-        if (type(read_only) is not bool or mode not in ("code", "team", "computer") or not isinstance(task, str)
+        plan = body.get("plan", False)
+        if (type(plan) is not bool or type(read_only) is not bool or mode not in ("code", "team", "computer") or not isinstance(task, str)
                 or not 0 < len(task.strip()) <= 4000 or not isinstance(auto, list)
                 or any(action not in ("write", "exec") for action in auto) or type(steps) is not int or not 1 <= steps <= 60
                 or (test is not None and not isinstance(test, str))):
@@ -383,13 +384,13 @@ class Handler(BaseHTTPRequestHandler):
                 describe = ((lambda png, q: self.server.media.describe(png, q)["text"])
                             if self.server.media.vision else None)
                 out = Computer(brain, backend(), policy, self.server.computer_apps, describe).solve(
-                    run_task, steps, event, emit)
+                    run_task, steps, event, emit, plan=plan)
             else:
                 from coding import CodingAgent, Workspace
                 ws = Workspace(self.server.workspace)
                 if mode == "code":
                     out = CodingAgent(brain, ws, policy).solve(run_task, None if read_only else test, steps,
-                        event=event, emit=emit, write=not read_only, execute=not read_only)
+                        event=event, emit=emit, write=not read_only, execute=not read_only, plan=plan)
                 else:
                     from team import Team
                     out = Team(brain, ws, policy).solve(run_task, test, steps=steps, event=event, emit=emit)

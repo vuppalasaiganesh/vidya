@@ -209,6 +209,27 @@ const conversationUI = (() => {
       if (current===s && s.video===v) { stopVideo(s); hint(s,err.message); }
     }
   }
+  // Reuse the tiny change detector grid. Movement hints only, cleared with video.
+  function motionHint(v,pixels) {
+    if (!v.previous || performance.now()-v.last>15000) { v.motion=null; return ''; }
+    let x=0,y=0,n=0;
+    for (let i=0;i<pixels.length;i+=4) {
+      let diff=0;
+      for (let c=0;c<3;c++) diff+=Math.abs(pixels[i+c]-v.previous[i+c]);
+      if (diff>135) { x+=(i/4)%32; y+=Math.floor(i/128); n++; }
+    }
+    if (n<5 || n>230) { v.motion=null; return ''; }
+    x/=n; y/=n;
+    const prev=v.motion;
+    v.motion={x,y};
+    const area=(y<6?'upper':y<12?'middle':'lower')+' '+(x<11?'left':x<21?'center':'right');
+    let direction='';
+    if (prev && Math.hypot(x-prev.x,y-prev.y)>3) {
+      direction=Math.abs(x-prev.x)>Math.abs(y-prev.y)?
+        (x>prev.x?'right':'left'):(y>prev.y?'down':'up');
+    }
+    return 'Changed region near '+area+(direction?', shifted '+direction:'')+'. ';
+  }
   async function observe(s,epoch,question) {
     const v=s.video, video=$('sessionVideo');
     if (!v?.ready || !video.videoWidth || video.readyState<2) return;
@@ -240,13 +261,14 @@ const conversationUI = (() => {
     size.setUint16(0,query.length);
     const text=await sendMedia('image',new Blob([size,query,jpeg]),true);
     if (current!==s || s.video!==v || s.epoch!==epoch) return;
+    const motion=motionHint(v,pixels);
     v.previous=pixels;
     v.last=performance.now();
     v.next=v.last+2200;
-    v.scenes.push({at,text:text.slice(0,680)});
+    v.scenes.push({at,text:(motion+text).slice(0,680)});
     v.scenes=v.scenes.slice(-3);
     $('sceneNote').hidden=false;
-    $('sceneNote').textContent='Unverified · '+new Date(at).toLocaleTimeString()+' · '+text;
+    $('sceneNote').textContent='Unverified · '+new Date(at).toLocaleTimeString()+' · '+motion+text;
   }
   function enqueue(s,turn) {
     interrupt(s);

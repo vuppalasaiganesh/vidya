@@ -16,14 +16,18 @@ Every tool call still passes through Vidya's Policy / Guard, so approvals,
 budgets, secret redaction, and the STOP kill switch apply across the whole run.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import hashlib
+import os
+import tempfile
+from dialogue import check
 import json
 from pathlib import Path
 import re
 import threading
 import time
 
-from agents import Policy, Tool, run as agent_run, schema
+from agents import FAILED, Policy, Tool, run as agent_run, schema
 
 TEMPLATE_VAR = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 
@@ -78,8 +82,10 @@ def waves(steps):
     """Topologically group steps into parallelizable execution waves."""
     done, pending, out = set(), list(steps), []
     by_id = {s.id for s in steps}
+    if any(dep not in by_id for s in steps for dep in s.after):
+        raise ValueError("Unknown workflow dependency")
     while pending:
-        ready = [s for s in pending if all(dep not in by_id or dep in done for dep in s.after)]
+        ready = [s for s in pending if all(dep in done for dep in s.after)]
         if not ready:
             raise ValueError(f"Workflow has a dependency cycle involving: {[s.id for s in pending]}")
         out.append(ready)
@@ -94,6 +100,11 @@ class Workflow:
         self.description = description
         self.steps = [s if isinstance(s, Step) else Step(**s) for s in steps]
         ids = [s.id for s in self.steps]
+        if any(bool(s.tool) == bool(s.prompt) for s in self.steps):
+            raise ValueError("Each step needs exactly one tool or prompt")
+        if any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key)
+               or key == "inputs" for key in ids):
+            raise ValueError("Use simple step IDs other than inputs")
         if len(ids) != len(set(ids)):
             raise ValueError("Workflow step ids must be unique.")
 
@@ -102,88 +113,168 @@ class Workflow:
         data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
         return cls(data["name"], data["steps"], description=data.get("description", ""))
 
-    def run(self, tools, policy=None, inputs=None, brain=None, checkpoint=None, parallel=True, emit=None):
+    def run(self, tools, policy=None, inputs=None, brain=None, checkpoint=None, parallel=True, emit=None, *, reconcile=None):
+        path = Path(checkpoint).expanduser() if checkpoint else None
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                raise ValueError("Use a private checkpoint file")
+            with path.with_name(path.name+".lock").open("a") as handle:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self._run(tools, policy, inputs, brain, path, parallel, emit, reconcile)
+        return self._run(tools, policy, inputs, brain, None, parallel, emit, reconcile)
+
+    def _run(self, tools, policy, inputs, brain, path, parallel, emit, reconcile):
         policy = policy or Policy(allow=("read",))
         emit = emit or (lambda item: None)
         by_name = {t.name: t for t in tools}
-        ckpt_path = Path(checkpoint).expanduser() if checkpoint else None
+        if len(by_name) != len(tools):
+            raise ValueError("Ambiguous workflow tool names")
+        groups = waves(self.steps)
+        if any(step.tool and step.tool not in by_name for step in self.steps):
+            raise ValueError("Workflow references an unavailable tool")
+        definition = dict(name=self.name, steps=[asdict(s) for s in self.steps], inputs=inputs or {},
+                          tools=[(t.spec(), t.risk, t.untrusted) for t in tools])
+        identity = hashlib.sha256(json.dumps(definition, sort_keys=True, allow_nan=False,
+                                               default=str).encode()).hexdigest()
         results = {}
-        if ckpt_path and ckpt_path.exists():
-            saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
-            results.update(saved.get("results", {}))
+        if path and path.exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if saved.get("identity") != identity:
+                raise ValueError("Different workflow, inputs or tools. Review prior actions before starting fresh.")
+            results = saved["results"]
+            for key, rec in results.items():
+                if rec.get("untrusted") and hasattr(policy, "note_untrusted"):
+                    policy.note_untrusted(key, rec["output"])
         lock = threading.Lock()
         t0 = time.monotonic()
 
-        def save_checkpoint():
-            if not ckpt_path:
-                return
-            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            ckpt_path.write_text(json.dumps(dict(name=self.name, results=results), indent=2, default=str),
-                                 encoding="utf-8")
+        def save(step, rec):
+            with lock:
+                results[step.id] = rec
+                if path:
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                                     delete=False) as tmp:
+                        try:
+                            json.dump(dict(name=self.name, identity=identity, results=results), tmp, default=str)
+                            tmp.flush()
+                            os.fsync(tmp.fileno())
+                        except BaseException:
+                            Path(tmp.name).unlink(missing_ok=True)
+                            raise
+                    os.replace(tmp.name, path)
+                    if os.name != "nt":
+                        directory = os.open(path.parent, os.O_RDONLY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+            return rec
+
+        # Only an explicit host callback can resolve ambiguous outcomes. Never expose it as a tool.
+        for step in self.steps:
+            rec = results.get(step.id, {})
+            if rec.get("status") in ("pending", "uncertain"):
+                decision = reconcile(step.id, dict(rec)) if reconcile else None
+                if decision == ("not_run", ""):
+                    save(step, dict(status="retry", output=""))
+                elif (isinstance(decision, tuple) and len(decision) == 2 and decision[0] == "completed"
+                      and isinstance(decision[1], str)):
+                    from safety import quarantine
+                    if hasattr(policy, "note_untrusted"):
+                        policy.note_untrusted(step.id, decision[1])
+                    save(step, dict(status="ok", output=quarantine(decision[1], "reconciliation"),
+                                    untrusted=True, reconciled=True))
+                else:
+                    raise ValueError(f"Review the outcome of {step.id} before resuming. Automatic replay blocked.")
+
+        def check_stop():
+            if hasattr(policy, "halted") and policy.halted():
+                raise RuntimeError("Workflow paused by stop file")
+
+        def readonly(step):
+            return step.tool in by_name and by_name[step.tool].risk == "read"
 
         def exec_step(step):
+            check_stop()
             with lock:
-                if step.id in results and results[step.id].get("status") in ("ok", "skipped"):
-                    return results[step.id]
+                if results.get(step.id, {}).get("status") in ("ok", "skipped"):
+                    return
                 ctx = {"inputs": dict(inputs or {}), **results}
+            if any(ctx[dep]["status"] not in ("ok", "skipped") for dep in step.after):
+                save(step, dict(status="blocked", output="", elapsed=0.))
+                emit(dict(type="step_blocked", step=step.id))
+                return
             if not eval_condition(step.when, ctx):
-                rec = dict(status="skipped", output="", elapsed=0.0)
-                with lock:
-                    results[step.id] = rec
-                    save_checkpoint()
+                save(step, dict(status="skipped", output="", elapsed=0.))
                 emit(dict(type="step_skipped", step=step.id))
-                return rec
-
+                return
             emit(dict(type="step_start", step=step.id, tool=step.tool))
             start = time.monotonic()
-            last_err = None
-            attempts = 1 + max(0, int(step.retries))
-            for attempt in range(attempts):
+            retries = min(3, max(0, int(step.retries))) if readonly(step) else 0
+            pending = untrusted = False
+            for attempt in range(retries+1):
+                check_stop()
                 try:
                     if step.tool:
-                        tool = by_name.get(step.tool)
-                        if tool is None:
-                            raise KeyError(f"Unknown workflow tool: {step.tool}")
+                        tool = by_name[step.tool]
                         args = render_template(step.args, ctx)
+                        check(args, tool.parameters)
                         ok, reason = policy.permit(tool, args)
                         if not ok:
                             raise PermissionError(reason)
+                        check_stop()
+                        if not readonly(step):
+                            save(step, dict(status="pending", output=""))
+                            pending = True
+                            check_stop()
                         out = tool.run(**args)
-                        if tool.untrusted:
+                        if FAILED.match(str(out)):
+                            raise RuntimeError(str(out)[:300])
+                        untrusted = tool.untrusted
+                        if untrusted:
                             from safety import quarantine
+                            if hasattr(policy, "note_untrusted"):
+                                policy.note_untrusted(tool.name, str(out))
                             out = quarantine(str(out), step.tool)
-                    elif step.prompt:
-                        if brain is None:
-                            raise RuntimeError(f"Step {step.id} requires a brain for prompt execution.")
+                    elif step.prompt and brain is not None:
                         rendered = render_template(step.prompt, ctx)
-                        res = agent_run(brain, f"You are executing step {step.id} of workflow {self.name}.",
-                                        rendered, tools, policy, steps=8)
+                        save(step, dict(status="pending", output=""))
+                        pending = True
+                        res = agent_run(brain, f"Execute step {step.id} of workflow {self.name}.",
+                                        rendered, tools, policy, steps=8, plan=True)
+                        if res["stopped"] != "answered" or res["stats"]["failed"]:
+                            raise RuntimeError("Agent step incomplete or tool failure unresolved")
                         out = res["answer"]
                     else:
-                        raise ValueError(f"Step {step.id} must define either 'tool' or 'prompt'.")
-                    rec = dict(status="ok", output=str(out), elapsed=round(time.monotonic() - start, 3))
-                    with lock:
-                        results[step.id] = rec
-                        save_checkpoint()
-                    emit(dict(type="step_done", step=step.id, status="ok"))
-                    return rec
+                        raise ValueError("Provide a tool or a prompt with a brain")
+                    break
                 except Exception as exc:
-                    last_err = f"{type(exc).__name__}: {exc}"
-                    if attempt + 1 < attempts:
+                    if attempt < retries and isinstance(exc, (TimeoutError, ConnectionError)):
+                        emit(dict(type="step_retry", step=step.id, attempt=attempt+2))
+                        time.sleep(.2 * 2**attempt)
                         continue
-            rec = dict(status="error", output="", error=last_err, elapsed=round(time.monotonic() - start, 3))
-            with lock:
-                results[step.id] = rec
-                save_checkpoint()
-            emit(dict(type="step_error", step=step.id, error=last_err))
-            if not step.continue_on_error:
-                raise RuntimeError(f"Workflow {self.name} failed at step {step.id}: {last_err}")
-            return rec
+                    error = f"{type(exc).__name__}: {exc}"
+                    save(step, dict(status="uncertain" if pending else "error", output="", error=error,
+                                    elapsed=round(time.monotonic()-start, 3)))
+                    emit(dict(type="step_error", step=step.id, error=error))
+                    if pending or not step.continue_on_error:
+                        raise RuntimeError(f"Workflow stopped at {step.id}: {error}") from exc
+                    return
+            save(step, dict(status="ok", output=str(out), untrusted=untrusted,
+                            elapsed=round(time.monotonic()-start, 3)))
+            emit(dict(type="step_done", step=step.id, status="ok"))
 
         failed = None
         try:
-            for wave in waves(self.steps):
-                if parallel and len(wave) > 1:
+            for wave in groups:
+                if parallel and len(wave) > 1 and all(readonly(s) for s in wave):
                     with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
                         list(pool.map(exec_step, wave))
                 else:
@@ -191,14 +282,10 @@ class Workflow:
                         exec_step(step)
         except Exception as exc:
             failed = str(exc)
-
-        return dict(
-            name=self.name,
-            ok=(failed is None),
-            error=failed,
-            elapsed=round(time.monotonic() - t0, 3),
-            results=results,
-        )
+        if not failed and any(r["status"] not in ("ok", "skipped") for r in results.values()):
+            failed = "One or more steps failed or were blocked"
+        return dict(name=self.name, ok=failed is None, error=failed,
+                    elapsed=round(time.monotonic()-t0, 3), results=results)
 
 
 def workflow_tool(tools, policy, brain=None):
