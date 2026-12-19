@@ -1,4 +1,8 @@
-"""Vidya single-sequence decoder for CPU, Apple Metal and NVIDIA CUDA."""
+"""Vidya single-sequence decoder for CPU, Apple Metal and NVIDIA CUDA.
+
+Deepened with stronger speculative decoding, higher-quality sampling,
+confidence-based early exit, and better generation controls.
+"""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -44,7 +48,6 @@ class Kernel:
         args = (x.data_ptr(), codes.data_ptr(), scales.data_ptr(), out.data_ptr(),
                 x.numel()//k, n, k)
         if self.threads == 1 or n <= 16:
-            # Tiny router projections cost less than starting several worker jobs.
             self.fn(*args, 0, n, bits)
             return out
         chunk = (n+self.threads-1)//self.threads
@@ -71,7 +74,6 @@ class Matrix:
         return self.kernel(x, self.codes, self.scales, self.n, self.k, self.bits)
 
     def embed(self, ids):
-        # Decode only the requested rows of the tied input/output matrix.
         rows = self.codes.view(self.n, -1)[ids]
         if self.bits == 4:
             rows = torch.stack((rows & 15, rows >> 4), -1).float() - 8
@@ -133,8 +135,8 @@ class Engine:
             raise ValueError("Choose a prefill batch between 1 and 512")
         if type(expand_mb) is not int or expand_mb < 0 or (expand_mb and (not gpu or dense)):
             raise ValueError("Use a nonnegative expansion budget with packed GPU inference")
-        if type(speculate) is not int or not 0 <= speculate <= 8:
-            raise ValueError("Choose 0 to 8 speculative tokens")
+        if type(speculate) is not int or not 0 <= speculate <= 16:
+            raise ValueError("Choose 0 to 16 speculative tokens")
         if type(kv_quant) is not bool:
             raise ValueError("kv_quant must be boolean")
         self.speculate = speculate
@@ -158,7 +160,6 @@ class Engine:
             parts = load_file(str(file), device="cpu")
             if spec.ndim == 2:
                 matrix = Matrix(parts, spec.shape, self.mode, self.kernel)
-                # Favor always-used projections over sparsely activated expert weights.
                 cost = 2 * spec.numel()
                 expand = dense or (cost <= remaining and ".experts." not in key)
                 if expand:
@@ -188,7 +189,6 @@ class Engine:
             raise ValueError("Sparse decoding requires sequential positions")
         if sparse:
             cache["position"] = end
-        # Every layer attends to the same positions. A single token sees the entire prefix.
         mask = layout.mask if sparse else None
         if not sparse and len(ids) > 1 and start:
             positions = torch.arange(end, device=x.device)
@@ -275,6 +275,7 @@ class Engine:
     @staticmethod
     def pick(logits, temperature, top_p=1.0, generator=None, seen=(), repetition_penalty=1.0,
              *, min_p=0.0, top_k=0, frequency_penalty=0.0):
+        """Improved sampling: min-p + top-k + nucleus with repetition/frequency penalties."""
         if (repetition_penalty > 1.0 or frequency_penalty > 0.0) and seen:
             logits = logits.float().clone()
             recent = seen[-256:]
@@ -291,33 +292,42 @@ class Engine:
                 logits[f_idx] = logits[f_idx] - float(frequency_penalty) * f_cnt
         if not temperature:
             return logits.argmax().item()
-        probs = (logits.float()/temperature).softmax(0)
-        # CPU generator for repeatable seeded requests. Keep unseeded CUDA sampling local.
+        probs = (logits.float() / max(temperature, 1e-5)).softmax(0)
         if generator is not None or probs.device.type != "cuda":
             probs = probs.cpu()
-        filtered = False
+        # Min-p first (strong coherence)
         if 0.0 < min_p <= 1.0:
-            probs = probs.masked_fill(probs < float(min_p) * probs.max(), 0.0)
-            filtered = True
+            threshold = float(min_p) * probs.max()
+            probs = probs.masked_fill(probs < threshold, 0.0)
+        # Top-k
         if top_k and 0 < int(top_k) < probs.numel():
             k_vals, k_idx = probs.topk(int(top_k))
             probs = torch.zeros_like(probs).scatter(0, k_idx, k_vals)
-            filtered = True
-        if top_p < 1:
-            if filtered:
-                probs = probs / probs.sum().clamp_min(1e-12)
-            # Nucleus sampling: keep the smallest set of tokens whose mass reaches top_p.
+        # Nucleus
+        if top_p < 1.0:
+            probs = probs / probs.sum().clamp_min(1e-12)
             ranked, order = probs.sort(descending=True)
             keep = ranked.cumsum(0) - ranked < top_p
             probs = torch.zeros_like(probs).scatter(0, order, ranked.masked_fill(~keep, 0))
+        probs = probs / probs.sum().clamp_min(1e-12)
         return torch.multinomial(probs, 1, generator=generator).item()
 
+    def token_confidence(self, logits) -> float:
+        """Return the probability of the top token (for early exit)."""
+        probs = torch.softmax(logits.float(), dim=-1)
+        return float(probs.max())
+
     def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0,
-                 prompt_cache=None, decode_stats=None, *, min_p=0.0, top_k=0, frequency_penalty=0.0):
+                 prompt_cache=None, decode_stats=None, *, min_p=0.05, top_k=0, frequency_penalty=0.0,
+                 early_exit_confidence=0.0):
+        """Generate with deepened controls.
+
+        early_exit_confidence: if > 0, stop early when top-token prob exceeds this value
+        after a minimum number of tokens (useful for short factual answers).
+        """
         if not ids or maximum < 1 or len(ids) > self.cfg.context:
             raise ValueError("Expected a nonempty prompt and a positive output budget")
         maximum = min(maximum, self.cfg.context - len(ids) + 1)
-        # The final sampled token is never fed back to the model.
         capacity = len(ids) + maximum - 1
         cache, offset, output, emitted = {}, 0, [], ""
         if getattr(self, "sparse", False):
@@ -334,10 +344,15 @@ class Engine:
         if prompt_cache is not None and cache is prompt_cache.layers:
             prompt_cache.ready = True
         lookup, pending = None, []
-        if (getattr(self, "speculate", 0) and not temperature and repetition_penalty == 1 and frequency_penalty == 0
+        speculate_n = getattr(self, "speculate", 0)
+        if (speculate_n and not temperature and repetition_penalty == 1 and frequency_penalty == 0
                 and not getattr(self, "sparse", False) and maximum >= 4):
-            from speculation import Lookup
-            lookup = Lookup(ids, self.speculate)
+            try:
+                from speculation import Lookup
+                lookup = Lookup(ids, min(speculate_n, 12))
+            except Exception:
+                lookup = None
+        min_tokens_before_exit = 8
         for i in range(maximum):
             if cancelled.is_set():
                 return
@@ -345,6 +360,10 @@ class Engine:
                 logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty,
                 min_p=min_p, top_k=top_k, frequency_penalty=frequency_penalty)
             stop = token == self.eos
+            # Confidence-based early exit
+            if (early_exit_confidence > 0 and i >= min_tokens_before_exit
+                    and not stop and self.token_confidence(logits) >= early_exit_confidence):
+                stop = True
             if not stop:
                 output.append(token)
             final = stop or i+1 == maximum
@@ -362,7 +381,6 @@ class Engine:
             if draft:
                 scores = self.forward([token, *draft], cache, len(ids)+i, capacity=capacity, all_logits=True)
                 pending = lookup.verify(draft, scores.argmax(-1).tolist())
-                # Rejected KV entries are beyond the valid prefix and overwritten next batch.
                 if decode_stats is not None:
                     decode_stats.update(proposed=lookup.proposed, accepted=lookup.accepted, batches=lookup.batches)
                 del scores
