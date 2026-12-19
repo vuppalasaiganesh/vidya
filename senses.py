@@ -42,6 +42,7 @@ import wave
 import numpy as np
 
 from agents import Tool, schema
+from media_budget import MediaBudgetManager, MediaBusyError, MODEL_ESTIMATES_MIB, clamp_dimensions
 
 BLOCKED_IMAGE = re.compile(
     r"(?i)\b(child|minor|underage|teen|schoolgirl|schoolboy|loli|shota)\b.*\b(nude|naked|sexual|explicit|nsfw)\b"
@@ -64,6 +65,10 @@ def _fmt_ts(seconds):
 def _inference_ctx():
     torch = sys.modules.get("torch")
     return torch.inference_mode() if torch is not None and hasattr(torch, "inference_mode") else nullcontext()
+
+
+def _is_oom_error(exc):
+    return "out of memory" in str(exc).lower()
 
 
 def _clear_device_cache():
@@ -310,7 +315,7 @@ def _load_mono_audio(path, sample_rate=24000):
 
 class Senses:
     def __init__(self, folders, media=None, artist=None, painter=None, video_gen=None, speech_voice=None, out=None,
-                 brain=None):
+                 brain=None, budget=None, memory_profile="auto", idle_timeout=None):
         self.folders = [Path(f).expanduser().resolve() for f in folders]
         self.media, self.artist, self.painter = media, artist, painter
         self.video_gen = video_gen
@@ -324,6 +329,88 @@ class Senses:
         self._speech_cache_bytes = 0
         self._duration_cache = {}
         self.last_report = None
+        self.budget = (
+            budget if budget is not None else MediaBudgetManager(
+                profile=memory_profile,
+                idle_timeout=idle_timeout,
+                cache_clear_fn=_clear_device_cache,
+            )
+        )
+        self._register_budget_models()
+
+    def _register_budget_models(self):
+        self.budget.register_model(
+            "tts",
+            is_loaded=lambda: bool(self._tts_pipelines),
+            unload=self._unload_tts,
+            estimated_mib=MODEL_ESTIMATES_MIB["tts"],
+        )
+        self.budget.register_model(
+            "speech",
+            is_loaded=lambda: getattr(self.media, "recognizer", None) is not None,
+            unload=self._unload_speech,
+            estimated_mib=MODEL_ESTIMATES_MIB["speech"],
+        )
+        self.budget.register_model(
+            "vision",
+            is_loaded=lambda: getattr(self.media, "model", None) is not None,
+            unload=self._unload_vision,
+            estimated_mib=MODEL_ESTIMATES_MIB["vision"],
+        )
+        self.budget.register_model(
+            "image",
+            is_loaded=lambda: (
+                getattr(self.painter, "pipe", None) is not None
+                or getattr(self.artist, "pipeline", None) is not None
+            ),
+            unload=self._unload_image,
+            estimated_mib=MODEL_ESTIMATES_MIB["flux" if isinstance(self.painter, Flux) else "sd15"],
+        )
+        self.budget.register_model(
+            "video",
+            is_loaded=lambda: getattr(self.video_gen, "pipe", None) is not None,
+            unload=self._unload_video,
+            estimated_mib=MODEL_ESTIMATES_MIB["video"],
+        )
+
+    def _unload_tts(self):
+        with self._tts_lock:
+            self._tts_pipelines.clear()
+
+    def _unload_speech(self):
+        if self.media is not None and hasattr(self.media, "recognizer"):
+            self.media.recognizer = None
+
+    def _unload_vision(self):
+        if self.media is not None:
+            if hasattr(self.media, "model"):
+                self.media.model = None
+            if hasattr(self.media, "processor"):
+                self.media.processor = None
+
+    def _unload_image(self):
+        if self.painter is not None:
+            if hasattr(self.painter, "unload"):
+                self.painter.unload()
+            elif hasattr(self.painter, "pipe"):
+                self.painter.pipe = None
+        if self.artist is not None and hasattr(self.artist, "pipeline"):
+            self.artist.pipeline = None
+
+    def _unload_video(self):
+        if self.video_gen is not None:
+            if hasattr(self.video_gen, "unload"):
+                self.video_gen.unload()
+            elif hasattr(self.video_gen, "pipe"):
+                self.video_gen.pipe = None
+
+    def memory_status(self, release_idle=False):
+        """Return JSON summary of estimated GPU VRAM, loaded media models, and active laptop tier."""
+        released = self.budget.release_idle() if release_idle else []
+        info = self.budget.status()
+        if release_idle:
+            info["released_idle"] = released
+        return json.dumps(info, indent=2)
 
     def understand_prompt(self, prompt, mode="general"):
         """Analyze a user prompt, fix spelling/wording/grammar mistakes, and build structured visual/story specs."""
@@ -338,20 +425,19 @@ class Senses:
         return json.dumps(report, ensure_ascii=False, indent=2)
 
     def _get_kokoro(self, lang_code):
+        self.budget.release_idle()
         from kokoro import KPipeline
         with self._tts_lock:
             pipe = self._tts_pipelines.get(lang_code)
             if pipe is None:
                 pipe = KPipeline(lang_code=lang_code)
                 self._tts_pipelines[lang_code] = pipe
-            return pipe
+        self.budget.touch_model("tts")
+        return pipe
 
     def unload_models(self):
-        """Release cached TTS and video diffusion pipelines to reclaim RAM/VRAM."""
-        with self._tts_lock:
-            self._tts_pipelines.clear()
-        if self.video_gen is not None and hasattr(self.video_gen, "unload"):
-            self.video_gen.unload()
+        """Release cached TTS, vision, speech, image, and video pipelines to reclaim RAM/VRAM."""
+        self.budget.release_all()
         _clear_device_cache()
 
     def path(self, name):
@@ -365,7 +451,9 @@ class Senses:
     def see_image(self, path, question="Describe this image and any visible text."):
         if not self.media:
             return "No vision model configured (start with --vision-model)."
-        return self.media.describe(self.path(path).read_bytes(), question)["text"]
+        raw = self.path(path).read_bytes()
+        with self.budget.heavy_job("vision"):
+            return self.media.describe(raw, question)["text"]
 
     def _probe_duration(self, video):
         if not shutil.which("ffprobe"):
@@ -453,34 +541,36 @@ class Senses:
             return "No vision model configured (start with --vision-model)."
         n_frames = max(2, min(int(frames), 32))
         duration, shots, tmp = self.frames(video, n_frames, mode=mode, start_sec=start_sec, end_sec=end_sec)
-        try:
-            notes = []
-            prev_sig = None
-            for at, f in shots:
-                raw = f.read_bytes()
-                if dedupe:
-                    try:
-                        from PIL import Image
-                        sig = np.asarray(Image.open(BytesIO(raw)).convert("L").resize((16, 16)), dtype=np.float32)
-                        if prev_sig is not None and float(np.mean(np.abs(sig - prev_sig))) < 2.0:
-                            notes.append(f"[{_fmt_ts(at)}] (unchanged from previous frame)")
-                            continue
-                        prev_sig = sig
-                    except Exception:
-                        prev_sig = None
-                notes.append(f"[{_fmt_ts(at)}] {self.media.describe(raw, question)['text']}")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        speech = ""
-        if getattr(self.media, "speech", None):
+        with self.budget.heavy_job("vision"):
             try:
-                start = max(0., float(start_sec or 0))
-                end = min(duration, float(end_sec) if end_sec is not None else duration, start+60)
-                if end > start:
-                    raw = self.audio_samples(video, end-start, start)
-                    speech = f"\nSpeech [{_fmt_ts(start)}–{_fmt_ts(end)}]: " + self.media.transcribe(raw)["text"]
-            except Exception as exc:
-                speech = f"\n(No speech transcribed: {exc})"
+                notes = []
+                prev_sig = None
+                for at, f in shots:
+                    raw = f.read_bytes()
+                    if dedupe:
+                        try:
+                            from PIL import Image
+                            sig = np.asarray(Image.open(BytesIO(raw)).convert("L").resize((16, 16)), dtype=np.float32)
+                            if prev_sig is not None and float(np.mean(np.abs(sig - prev_sig))) < 2.0:
+                                notes.append(f"[{_fmt_ts(at)}] (unchanged from previous frame)")
+                                continue
+                            prev_sig = sig
+                        except Exception:
+                            prev_sig = None
+                    notes.append(f"[{_fmt_ts(at)}] {self.media.describe(raw, question)['text']}")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            speech = ""
+            if getattr(self.media, "speech", None):
+                try:
+                    start = max(0., float(start_sec or 0))
+                    end = min(duration, float(end_sec) if end_sec is not None else duration, start+60)
+                    if end > start:
+                        raw = self.audio_samples(video, end-start, start)
+                        self.budget.touch_model("speech")
+                        speech = f"\nSpeech [{_fmt_ts(start)}–{_fmt_ts(end)}]: " + self.media.transcribe(raw)["text"]
+                except Exception as exc:
+                    speech = f"\n(No speech transcribed: {exc})"
         return f"Video ({duration:.1f}s, {len(notes)} frames, mode={mode}):\n" + "\n".join(notes) + speech
 
     def inspect_frame(self, path, timestamp_sec, question="Describe every detail and visible text in this frame."):
@@ -498,7 +588,8 @@ class Senses:
                  "-vf", "scale=1024:-2", str(frame_file)],
                 timeout=60, check=True,
             )
-            desc = self.media.describe(frame_file.read_bytes(), question)["text"]
+            with self.budget.heavy_job("vision"):
+                desc = self.media.describe(frame_file.read_bytes(), question)["text"]
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return f"Frame at {_fmt_ts(at)}: {desc}"
@@ -506,7 +597,9 @@ class Senses:
     def transcribe(self, path):
         if not self.media or not getattr(self.media, "speech", None):
             return "No speech model configured (start with --speech-model)."
-        return self.media.transcribe(self.audio_samples(self.path(path)))["text"]
+        raw = self.audio_samples(self.path(path))
+        with self.budget.heavy_job("speech"):
+            return self.media.transcribe(raw)["text"]
 
     def _cache_speech(self, key, suffix, data):
         if len(data) > _SPEECH_CACHE_ITEM_CAP:
@@ -604,7 +697,8 @@ class Senses:
             finally:
                 path.unlink(missing_ok=True)
 
-    def draw(self, prompt, width=768, height=768, seed=None, negative_prompt=None, retries=2, auto_fix=True):
+    def draw(self, prompt, width=768, height=768, seed=None, negative_prompt=None, retries=2, auto_fix=True,
+             low_memory=False):
         import director
         if BLOCKED_IMAGE.search(str(prompt or "")):
             return "Refused: that image request is not allowed."
@@ -619,48 +713,84 @@ class Senses:
         if maker is None:
             return "No image model configured (start with --art-model)."
 
-        def _render_once(render_prompt, render_seed, neg_override=None):
-            neg = neg_override if neg_override is not None else spec["negative_prompt"]
-            try:
-                return maker.render(render_prompt, width=width, height=height, seed=render_seed,
-                                    negative_prompt=neg)
-            except TypeError:
-                return maker.render(render_prompt)
+        model_kind = "flux" if isinstance(maker, Flux) else "sd15"
+        min_dim = 256 if (maker is self.artist and int(width) >= 256 and int(height) >= 256) else 128
 
-        best_png = _render_once(spec["enhanced"], seed)
-        best_qa = director.analyze_image(best_png, spec=spec, media=self.media)
-        seed_offsets = (97, 193, 307)
-        for attempt in range(max(0, int(retries))):
-            if best_qa["ok"]:
-                break
-            fixes_hint = []
-            neg_extra = []
-            issues = best_qa["issues"]
-            if any(k in issues for k in ("underexposed", "overexposed", "blown_highlights")):
-                fixes_hint.append("well-lit balanced exposure, natural dynamic range")
-            if "flat_low_contrast" in issues or "blurry_or_blank" in issues:
-                fixes_hint.append("crisp sharp details, clear contrast")
-            if "high_frequency_noise" in issues:
-                fixes_hint.append("clean coherent smooth surfaces")
-                neg_extra.append("grainy static, noise artifacts, corrupted pixels")
-            if "color_mismatch" in issues:
-                fixes_hint.append("pure monochrome black and white grayscale")
-            if "desaturated_color_mismatch" in issues:
-                fixes_hint.append("rich vivid natural colors")
-            if "semantic_mismatch" in issues or "spatial_layout_mismatch" in issues:
-                fixes_hint.append(f"clearly showing {spec['entities'].get('subject', spec['corrected'])[:120]}")
-            extra = ", ".join(fixes_hint) or "crisp sharp details, balanced lighting"
-            refined = (spec["enhanced"] + ", " + extra)[:580]
-            neg_used = spec["negative_prompt"]
-            if neg_extra:
-                neg_used = ", ".join(p for p in (neg_used, *neg_extra) if p)[:580]
-            offset = seed_offsets[attempt] if attempt < len(seed_offsets) else (attempt + 1) * 97
-            retry_seed = (0 if seed is None else int(seed)) + offset
-            cand_png = _render_once(refined, retry_seed, neg_override=neg_used)
-            if cand_png != best_png:
-                cand_qa = director.analyze_image(cand_png, spec=spec, media=self.media)
-                if cand_qa["score"] > best_qa["score"]:
-                    best_png, best_qa = cand_png, cand_qa
+        with self.budget.heavy_job("image", required_mib=MODEL_ESTIMATES_MIB[model_kind]):
+            img_plan = self.budget.recommend_image_settings(
+                width=width, height=height, retries=retries, low_memory=low_memory,
+                min_size=min_dim, model_kind=model_kind,
+            )
+            if isinstance(maker, Flux) and maker.pipe is None and img_plan["offload"] in ("sequential", "model"):
+                maker.offload = img_plan["offload"]
+            eff_w, eff_h = img_plan["width"], img_plan["height"]
+            eff_retries = img_plan["retries"]
+            qa_media = None if img_plan["skip_vlm_critique"] else self.media
+
+            def _render_once(render_prompt, render_seed, neg_override=None, rw=None, rh=None):
+                neg = neg_override if neg_override is not None else spec["negative_prompt"]
+                cur_w = eff_w if rw is None else rw
+                cur_h = eff_h if rh is None else rh
+                try:
+                    return maker.render(render_prompt, width=cur_w, height=cur_h, seed=render_seed,
+                                        negative_prompt=neg)
+                except TypeError:
+                    return maker.render(render_prompt)
+
+            try:
+                best_png = _render_once(spec["enhanced"], seed)
+            except RuntimeError as exc:
+                if not _is_oom_error(exc):
+                    raise
+                self.budget.handle_oom()
+                eff_w, eff_h = clamp_dimensions(eff_w, eff_h, 512, 512, min_size=min_dim, multiple=8)
+                eff_retries = 0
+                qa_media = None
+                img_plan = dict(img_plan, width=eff_w, height=eff_h, retries=0,
+                                skip_vlm_critique=True, oom_recovered=True)
+                if isinstance(maker, Flux):
+                    maker.offload = "sequential"
+                best_png = _render_once(spec["enhanced"], seed, rw=eff_w, rh=eff_h)
+
+            best_qa = director.analyze_image(best_png, spec=spec, media=qa_media)
+            seed_offsets = (97, 193, 307)
+            for attempt in range(max(0, int(eff_retries))):
+                if best_qa["ok"]:
+                    break
+                fixes_hint = []
+                neg_extra = []
+                issues = best_qa["issues"]
+                if any(k in issues for k in ("underexposed", "overexposed", "blown_highlights")):
+                    fixes_hint.append("well-lit balanced exposure, natural dynamic range")
+                if "flat_low_contrast" in issues or "blurry_or_blank" in issues:
+                    fixes_hint.append("crisp sharp details, clear contrast")
+                if "high_frequency_noise" in issues:
+                    fixes_hint.append("clean coherent smooth surfaces")
+                    neg_extra.append("grainy static, noise artifacts, corrupted pixels")
+                if "color_mismatch" in issues:
+                    fixes_hint.append("pure monochrome black and white grayscale")
+                if "desaturated_color_mismatch" in issues:
+                    fixes_hint.append("rich vivid natural colors")
+                if "semantic_mismatch" in issues or "spatial_layout_mismatch" in issues:
+                    fixes_hint.append(f"clearly showing {spec['entities'].get('subject', spec['corrected'])[:120]}")
+                extra = ", ".join(fixes_hint) or "crisp sharp details, balanced lighting"
+                refined = (spec["enhanced"] + ", " + extra)[:580]
+                neg_used = spec["negative_prompt"]
+                if neg_extra:
+                    neg_used = ", ".join(p for p in (neg_used, *neg_extra) if p)[:580]
+                offset = seed_offsets[attempt] if attempt < len(seed_offsets) else (attempt + 1) * 97
+                retry_seed = (0 if seed is None else int(seed)) + offset
+                try:
+                    cand_png = _render_once(refined, retry_seed, neg_override=neg_used)
+                except RuntimeError as exc:
+                    if _is_oom_error(exc):
+                        self.budget.handle_oom()
+                        break
+                    raise
+                if cand_png != best_png:
+                    cand_qa = director.analyze_image(cand_png, spec=spec, media=qa_media)
+                    if cand_qa["score"] > best_qa["score"]:
+                        best_png, best_qa = cand_png, cand_qa
 
         from PIL import Image, PngImagePlugin
         info = PngImagePlugin.PngInfo()
@@ -670,7 +800,7 @@ class Senses:
         info.add_text("QualityScore", str(best_qa["score"]))
         file = self.out / f"image-{uuid.uuid4().hex}.png"
         Image.open(BytesIO(best_png)).save(file, pnginfo=info)
-        self.last_report = dict(kind="image", file=str(file), spec=spec, quality=best_qa)
+        self.last_report = dict(kind="image", file=str(file), spec=spec, quality=best_qa, budget=img_plan)
         return f"Saved image to {file}"
 
     def edit_image(self, path, operation, width=None, height=None, grayscale=False, rotate=0,
@@ -745,7 +875,8 @@ class Senses:
             if maker is not None and hasattr(maker, "img2img"):
                 buf = BytesIO()
                 img.save(buf, format="PNG")
-                out_png = maker.img2img(buf.getvalue(), spec["enhanced"], negative_prompt=spec["negative_prompt"])
+                with self.budget.heavy_job("image"):
+                    out_png = maker.img2img(buf.getvalue(), spec["enhanced"], negative_prompt=spec["negative_prompt"])
                 img = Image.open(BytesIO(out_png)).convert("RGB")
             else:
                 low = spec["corrected"].lower()
@@ -765,7 +896,8 @@ class Senses:
         return f"Saved edited image to {file} ({img.width}x{img.height})"
 
     def generate_video(self, prompt, seconds=4, fps=16, image_path=None, narration=None, width=768, height=512,
-                       image_paths=None, seed=None, consistent=True, ambience=False, captions=False, pace="auto"):
+                       image_paths=None, seed=None, consistent=True, ambience=False, captions=False, pace="auto",
+                       low_memory=False):
         import director
         if BLOCKED_IMAGE.search(str(prompt or "")):
             return "Refused: that video request is not allowed."
@@ -784,182 +916,237 @@ class Senses:
         temp_keyframes = []
         consistency = None
         captions_file = None
-        try:
-            if narration:
-                narr_text = story["narration"] or narration
-                spoken = self.speak(narr_text)
-                if spoken.startswith("Saved speech to "):
-                    audio_file = Path(spoken.removeprefix("Saved speech to ").strip())
-                    temp_files.append(audio_file)
-                    audio_dur = _audio_duration_seconds(audio_file)
-                    if audio_dur > director.MAX_VIDEO_SECONDS:
-                        secs = director.MAX_VIDEO_SECONDS
-                        story = director.plan_story(prompt, seconds=secs, brain=self.brain, seed=seed,
-                                                    narration=narration, pace=pace)
-                        fit_speed = min(2.0, max(1.05, round(audio_dur / (director.MAX_VIDEO_SECONDS - 0.4), 2)))
-                        audio_file.unlink(missing_ok=True)
-                        spoken2 = self.speak(narr_text, speed=fit_speed)
-                        if spoken2.startswith("Saved speech to "):
-                            audio_file = Path(spoken2.removeprefix("Saved speech to ").strip())
-                            temp_files.append(audio_file)
-                        else:
-                            audio_file = None
-                    elif audio_dur > secs:
-                        secs = min(director.MAX_VIDEO_SECONDS, max(secs, math.ceil(audio_dur)))
-                        story = director.plan_story(prompt, seconds=secs, brain=self.brain, seed=seed,
-                                                    narration=narration, pace=pace)
+        with self.budget.heavy_job("video", required_mib=MODEL_ESTIMATES_MIB["video"]):
+            has_sb = bool((image_paths or image_path or self.painter or self.artist) and shutil.which("ffmpeg"))
+            vid_plan = self.budget.recommend_video_settings(
+                width=width, height=height, seconds=secs, fps=fps, low_memory=low_memory,
+                has_video_gen=(self.video_gen is not None), has_storyboard_fallback=has_sb,
+            )
+            eff_w, eff_h = vid_plan["width"], vid_plan["height"]
+            eff_fps = vid_plan["fps"]
+            max_allowed_secs = min(director.MAX_VIDEO_SECONDS, vid_plan["max_seconds"])
+            secs = min(secs, max_allowed_secs)
+            if secs != story["seconds"] or vid_plan["max_shot_seconds"] < 4:
+                story = director.plan_story(
+                    prompt, seconds=secs, brain=self.brain,
+                    max_shot_seconds=vid_plan["max_shot_seconds"],
+                    seed=seed, narration=narration, pace=pace,
+                )
+                if BLOCKED_IMAGE.search(story["corrected"]) or any(BLOCKED_IMAGE.search(s["prompt"]) for s in story["shots"]):
+                    return "Refused: that video request is not allowed."
 
-            if ambience:
-                bg = director.synthesize_soundscape(story, secs, sample_rate=24000, seed=story["base_seed"])
-                if audio_file is not None and audio_file.exists():
-                    voice_samples = _load_mono_audio(audio_file, sample_rate=24000)
-                    mixed = director.mix_audio_tracks(voice_samples, bg, sample_rate=24000, duck_db=-11.0)
-                else:
-                    mixed = bg
-                master_wav = _write_mono_wav(self.out / f"mix-{uuid.uuid4().hex}.wav", mixed, sample_rate=24000)
-                temp_files.append(master_wav)
-                audio_file = master_wav
+            try:
+                if narration:
+                    narr_text = story["narration"] or narration
+                    spoken = self.speak(narr_text)
+                    if spoken.startswith("Saved speech to "):
+                        audio_file = Path(spoken.removeprefix("Saved speech to ").strip())
+                        temp_files.append(audio_file)
+                        audio_dur = _audio_duration_seconds(audio_file)
+                        if audio_dur > max_allowed_secs:
+                            secs = max_allowed_secs
+                            story = director.plan_story(
+                                prompt, seconds=secs, brain=self.brain,
+                                max_shot_seconds=vid_plan["max_shot_seconds"],
+                                seed=seed, narration=narration, pace=pace,
+                            )
+                            fit_speed = min(2.0, max(1.05, round(audio_dur / max(1.0, max_allowed_secs - 0.4), 2)))
+                            audio_file.unlink(missing_ok=True)
+                            spoken2 = self.speak(narr_text, speed=fit_speed)
+                            if spoken2.startswith("Saved speech to "):
+                                audio_file = Path(spoken2.removeprefix("Saved speech to ").strip())
+                                temp_files.append(audio_file)
+                            else:
+                                audio_file = None
+                        elif audio_dur > secs:
+                            secs = min(max_allowed_secs, max(secs, math.ceil(audio_dur)))
+                            story = director.plan_story(
+                                prompt, seconds=secs, brain=self.brain,
+                                max_shot_seconds=vid_plan["max_shot_seconds"],
+                                seed=seed, narration=narration, pace=pace,
+                            )
 
-            # 1. Native local video diffusion backend (Wan / CogVideoX / LTX-Video / SVD)
-            if self.video_gen is not None:
-                ref_bytes = self.path(image_path).read_bytes() if image_path else None
-                if consistent and len(story["shots"]) > 1 and hasattr(self.video_gen, "render_story"):
-                    self.video_gen.render_story(
-                        story, out_file, fps=fps, image=ref_bytes, width=width, height=height, audio_file=audio_file,
-                    )
-                    consistency = getattr(self.video_gen, "last_consistency", None)
-                elif hasattr(self.video_gen, "render_to_file"):
-                    self.video_gen.render_to_file(
-                        story["shots"][0]["prompt"], out_file, seconds=secs, fps=fps, image=ref_bytes,
-                        width=width, height=height, audio_file=audio_file, seed=story["base_seed"],
-                    )
-                else:
-                    mp4_bytes = self.video_gen.render(story["shots"][0]["prompt"], seconds=secs, fps=fps,
-                                                      image=ref_bytes, width=width, height=height)
-                    if audio_file is not None:
-                        with tempfile.TemporaryDirectory() as tmp:
-                            silent = Path(tmp) / "silent.mp4"
-                            silent.write_bytes(mp4_bytes)
-                            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(silent), "-i", str(audio_file),
-                                            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-movflags", "+faststart",
-                                            "-c:a", "aac", "-af", "apad", "-shortest", str(out_file)],
-                                           check=True, timeout=180)
+                if ambience:
+                    bg = director.synthesize_soundscape(story, secs, sample_rate=24000, seed=story["base_seed"])
+                    if audio_file is not None and audio_file.exists():
+                        voice_samples = _load_mono_audio(audio_file, sample_rate=24000)
+                        mixed = director.mix_audio_tracks(voice_samples, bg, sample_rate=24000, duck_db=-11.0)
                     else:
-                        out_file.write_bytes(mp4_bytes)
+                        mixed = bg
+                    master_wav = _write_mono_wav(self.out / f"mix-{uuid.uuid4().hex}.wav", mixed, sample_rate=24000)
+                    temp_files.append(master_wav)
+                    audio_file = master_wav
+
+                # 1. Native local video diffusion backend (Wan / CogVideoX / LTX-Video / SVD)
+                if self.video_gen is not None and not vid_plan["prefer_storyboard"]:
+                    ref_bytes = self.path(image_path).read_bytes() if image_path else None
+                    if (isinstance(self.video_gen, LocalVideoGen) and self.video_gen.pipe is None
+                            and vid_plan["offload"] in ("sequential", "model")):
+                        self.video_gen.offload = vid_plan["offload"]
+
+                    def _run_diffusion(rw, rh, rfps, rsteps):
+                        extra_steps = dict(steps=rsteps) if (rsteps is not None and isinstance(self.video_gen, LocalVideoGen)) else {}
+                        if consistent and len(story["shots"]) > 1 and hasattr(self.video_gen, "render_story"):
+                            self.video_gen.render_story(
+                                story, out_file, fps=rfps, image=ref_bytes, width=rw, height=rh,
+                                audio_file=audio_file, **extra_steps,
+                            )
+                            return getattr(self.video_gen, "last_consistency", None)
+                        if hasattr(self.video_gen, "render_to_file"):
+                            self.video_gen.render_to_file(
+                                story["shots"][0]["prompt"], out_file, seconds=secs, fps=rfps, image=ref_bytes,
+                                width=rw, height=rh, audio_file=audio_file, seed=story["base_seed"], **extra_steps,
+                            )
+                            return None
+                        mp4_bytes = self.video_gen.render(story["shots"][0]["prompt"], seconds=secs, fps=rfps,
+                                                          image=ref_bytes, width=rw, height=rh)
+                        if audio_file is not None:
+                            with tempfile.TemporaryDirectory() as tmp:
+                                silent = Path(tmp) / "silent.mp4"
+                                silent.write_bytes(mp4_bytes)
+                                subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(silent), "-i", str(audio_file),
+                                                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-movflags", "+faststart",
+                                                "-c:a", "aac", "-af", "apad", "-shortest", str(out_file)],
+                                               check=True, timeout=180)
+                        else:
+                            out_file.write_bytes(mp4_bytes)
+                        return None
+
+                    fell_back_to_storyboard = False
+                    try:
+                        consistency = _run_diffusion(eff_w, eff_h, eff_fps, vid_plan["steps"])
+                    except RuntimeError as exc:
+                        if not _is_oom_error(exc):
+                            raise
+                        self.budget.handle_oom()
+                        if has_sb:
+                            vid_plan = dict(vid_plan, prefer_storyboard=True, oom_recovered=True)
+                            fell_back_to_storyboard = True
+                        else:
+                            eff_w, eff_h = clamp_dimensions(eff_w, eff_h, 448, 256, min_size=128, multiple=8)
+                            eff_fps = min(eff_fps, 8)
+                            vid_plan = dict(vid_plan, width=eff_w, height=eff_h, fps=eff_fps, oom_recovered=True)
+                            if isinstance(self.video_gen, LocalVideoGen):
+                                self.video_gen.offload = "sequential"
+                            consistency = _run_diffusion(eff_w, eff_h, eff_fps, 12)
+
+                    if not fell_back_to_storyboard:
+                        if captions:
+                            captions_file = out_file.with_suffix(".vtt")
+                            captions_file.write_text(director.build_webvtt(story, total_seconds=secs), encoding="utf-8")
+                        self.last_report = dict(
+                            kind="video", file=str(out_file), story=story, consistency=consistency,
+                            ambience=bool(ambience), captions_file=str(captions_file) if captions_file else None,
+                            budget=vid_plan,
+                        )
+                        return f"Saved generated video to {out_file}"
+
+                # 2. Storyboard / Ken Burns composer using image_paths, image_path, or coherent multi-beat keyframes
+                if not shutil.which("ffmpeg"):
+                    return "No video model configured and ffmpeg is not installed. Configure --video-model or install ffmpeg."
+                imgs = []
+                kf_arrays = []
+                if image_paths:
+                    imgs = [self.path(p) for p in list(image_paths)[:8]]
+                elif image_path:
+                    imgs = [self.path(image_path)]
+                elif (self.painter or self.artist) is not None:
+                    shot_list = story["shots"] if consistent else story["shots"][:1]
+                    from PIL import Image
+                    ref_img = None
+                    for idx, shot in enumerate(shot_list):
+                        saved = self.draw(shot["prompt"], width=eff_w, height=eff_h,
+                                          seed=shot["seed"], negative_prompt=story["negative_prompt"],
+                                          retries=1, auto_fix=False, low_memory=low_memory)
+                        if saved.startswith("Saved image to "):
+                            kf = Path(saved.removeprefix("Saved image to ").strip())
+                            loaded = Image.open(kf).convert("RGB")
+                            if idx == 0:
+                                ref_img = loaded
+                                kf_arrays.append(np.asarray(loaded, dtype=np.uint8))
+                            elif ref_img is not None:
+                                matched = director.match_color_palette(loaded, ref_img, strength=0.65)
+                                matched.save(kf, format="PNG")
+                                kf_arrays.append(np.asarray(matched, dtype=np.uint8))
+                            imgs.append(kf)
+                            if idx > 0:
+                                temp_keyframes.append(kf)
+                    if kf_arrays:
+                        consistency = director.evaluate_video_consistency(kf_arrays)
+                if not imgs:
+                    return "No video model configured (pass --video-model, --art-model, or an input image_path)."
+
+                enc = _h264_encoder_args()
+                if len(imgs) == 1:
+                    total_frames = secs * eff_fps
+                    cam = story["shots"][0]["camera"] if story["shots"] else "zoom_in"
+                    vf = (f"scale={eff_w}:{eff_h}:force_original_aspect_ratio=increase,crop={eff_w}:{eff_h},"
+                          f"{_camera_zoompan(cam, total_frames, eff_w, eff_h, eff_fps)},format=yuv420p")
+                    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(imgs[0])]
+                    if audio_file is not None:
+                        cmd += ["-i", str(audio_file)]
+                    cmd += ["-vf", vf, "-t", str(secs), *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+                    if audio_file is not None:
+                        cmd += ["-c:a", "aac", "-af", "apad", "-shortest"]
+                    cmd.append(str(out_file))
+                else:
+                    cmd = ["ffmpeg", "-v", "error", "-y"]
+                    for img in imgs:
+                        cmd += ["-i", str(img)]
+                    if audio_file is not None:
+                        cmd += ["-i", str(audio_file)]
+                    if len(story["shots"]) == len(imgs):
+                        shot_secs = [float(s["seconds"]) for s in story["shots"]]
+                        cameras = [s["camera"] for s in story["shots"]]
+                        transitions = [s.get("transition", "fade") for s in story["shots"]]
+                    else:
+                        even = secs / float(len(imgs))
+                        shot_secs = [even] * len(imgs)
+                        cam_cycle = ("zoom_in", "pan_right", "dolly_diagonal", "zoom_out")
+                        cameras = [cam_cycle[i % len(cam_cycle)] for i in range(len(imgs))]
+                        transitions = ["fade"] * len(imgs)
+                    fade = 0.35 if min(shot_secs) >= 1.0 else 0.0
+                    filters = []
+                    for idx, (s_dur, cam) in enumerate(zip(shot_secs, cameras)):
+                        padded_dur = s_dur + (fade if idx < len(imgs) - 1 else 0.0)
+                        shot_frames = max(1, round(padded_dur * eff_fps))
+                        filters.append(
+                            f"[{idx}:v]scale={eff_w}:{eff_h}:force_original_aspect_ratio=increase,crop={eff_w}:{eff_h},"
+                            f"{_camera_zoompan(cam, shot_frames, eff_w, eff_h, eff_fps)},format=yuv420p,settb=AVTB[v{idx}]"
+                        )
+                    if fade > 0.0:
+                        prev_label = "v0"
+                        offset = 0.0
+                        for idx in range(1, len(imgs)):
+                            offset += shot_secs[idx - 1]
+                            out_label = "v" if idx == len(imgs) - 1 else f"xf{idx}"
+                            trans = transitions[idx - 1] if transitions[idx - 1] in ("fade", "smoothleft", "smoothright") else "fade"
+                            filters.append(
+                                f"[{prev_label}][v{idx}]xfade=transition={trans}:duration={fade:.2f}:offset={offset:.2f}[{out_label}]"
+                            )
+                            prev_label = out_label
+                    else:
+                        concat_in = "".join(f"[v{i}]" for i in range(len(imgs)))
+                        filters.append(f"{concat_in}concat=n={len(imgs)}:v=1:a=0,format=yuv420p[v]")
+                    cmd += ["-filter_complex", ";".join(filters), "-map", "[v]"]
+                    if audio_file is not None:
+                        cmd += ["-map", f"{len(imgs)}:a:0", "-c:a", "aac", "-af", "apad", "-shortest"]
+                    cmd += ["-t", str(secs), *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_file)]
+                subprocess.run(cmd, check=True, timeout=180)
                 if captions:
                     captions_file = out_file.with_suffix(".vtt")
                     captions_file.write_text(director.build_webvtt(story, total_seconds=secs), encoding="utf-8")
                 self.last_report = dict(
                     kind="video", file=str(out_file), story=story, consistency=consistency,
                     ambience=bool(ambience), captions_file=str(captions_file) if captions_file else None,
+                    budget=vid_plan,
                 )
                 return f"Saved generated video to {out_file}"
-
-            # 2. Storyboard / Ken Burns composer using image_paths, image_path, or coherent multi-beat keyframes
-            if not shutil.which("ffmpeg"):
-                return "No video model configured and ffmpeg is not installed. Configure --video-model or install ffmpeg."
-            imgs = []
-            kf_arrays = []
-            if image_paths:
-                imgs = [self.path(p) for p in list(image_paths)[:8]]
-            elif image_path:
-                imgs = [self.path(image_path)]
-            elif (self.painter or self.artist) is not None:
-                shot_list = story["shots"] if consistent else story["shots"][:1]
-                from PIL import Image
-                ref_img = None
-                for idx, shot in enumerate(shot_list):
-                    saved = self.draw(shot["prompt"], width=width, height=height,
-                                      seed=shot["seed"], negative_prompt=story["negative_prompt"],
-                                      retries=1, auto_fix=False)
-                    if saved.startswith("Saved image to "):
-                        kf = Path(saved.removeprefix("Saved image to ").strip())
-                        loaded = Image.open(kf).convert("RGB")
-                        if idx == 0:
-                            ref_img = loaded
-                            kf_arrays.append(np.asarray(loaded, dtype=np.uint8))
-                        elif ref_img is not None:
-                            matched = director.match_color_palette(loaded, ref_img, strength=0.65)
-                            matched.save(kf, format="PNG")
-                            kf_arrays.append(np.asarray(matched, dtype=np.uint8))
-                        imgs.append(kf)
-                        if idx > 0:
-                            temp_keyframes.append(kf)
-                if kf_arrays:
-                    consistency = director.evaluate_video_consistency(kf_arrays)
-            if not imgs:
-                return "No video model configured (pass --video-model, --art-model, or an input image_path)."
-
-            enc = _h264_encoder_args()
-            if len(imgs) == 1:
-                total_frames = secs * fps
-                cam = story["shots"][0]["camera"] if story["shots"] else "zoom_in"
-                vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-                      f"{_camera_zoompan(cam, total_frames, width, height, fps)},format=yuv420p")
-                cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(imgs[0])]
-                if audio_file is not None:
-                    cmd += ["-i", str(audio_file)]
-                cmd += ["-vf", vf, "-t", str(secs), *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-                if audio_file is not None:
-                    cmd += ["-c:a", "aac", "-af", "apad", "-shortest"]
-                cmd.append(str(out_file))
-            else:
-                cmd = ["ffmpeg", "-v", "error", "-y"]
-                for img in imgs:
-                    cmd += ["-i", str(img)]
-                if audio_file is not None:
-                    cmd += ["-i", str(audio_file)]
-                if len(story["shots"]) == len(imgs):
-                    shot_secs = [float(s["seconds"]) for s in story["shots"]]
-                    cameras = [s["camera"] for s in story["shots"]]
-                    transitions = [s.get("transition", "fade") for s in story["shots"]]
-                else:
-                    even = secs / float(len(imgs))
-                    shot_secs = [even] * len(imgs)
-                    cam_cycle = ("zoom_in", "pan_right", "dolly_diagonal", "zoom_out")
-                    cameras = [cam_cycle[i % len(cam_cycle)] for i in range(len(imgs))]
-                    transitions = ["fade"] * len(imgs)
-                fade = 0.35 if min(shot_secs) >= 1.0 else 0.0
-                filters = []
-                for idx, (s_dur, cam) in enumerate(zip(shot_secs, cameras)):
-                    padded_dur = s_dur + (fade if idx < len(imgs) - 1 else 0.0)
-                    shot_frames = max(1, round(padded_dur * fps))
-                    filters.append(
-                        f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-                        f"{_camera_zoompan(cam, shot_frames, width, height, fps)},format=yuv420p,settb=AVTB[v{idx}]"
-                    )
-                if fade > 0.0:
-                    prev_label = "v0"
-                    offset = 0.0
-                    for idx in range(1, len(imgs)):
-                        offset += shot_secs[idx - 1]
-                        out_label = "v" if idx == len(imgs) - 1 else f"xf{idx}"
-                        trans = transitions[idx - 1] if transitions[idx - 1] in ("fade", "smoothleft", "smoothright") else "fade"
-                        filters.append(
-                            f"[{prev_label}][v{idx}]xfade=transition={trans}:duration={fade:.2f}:offset={offset:.2f}[{out_label}]"
-                        )
-                        prev_label = out_label
-                else:
-                    concat_in = "".join(f"[v{i}]" for i in range(len(imgs)))
-                    filters.append(f"{concat_in}concat=n={len(imgs)}:v=1:a=0,format=yuv420p[v]")
-                cmd += ["-filter_complex", ";".join(filters), "-map", "[v]"]
-                if audio_file is not None:
-                    cmd += ["-map", f"{len(imgs)}:a:0", "-c:a", "aac", "-af", "apad", "-shortest"]
-                cmd += ["-t", str(secs), *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_file)]
-            subprocess.run(cmd, check=True, timeout=180)
-            if captions:
-                captions_file = out_file.with_suffix(".vtt")
-                captions_file.write_text(director.build_webvtt(story, total_seconds=secs), encoding="utf-8")
-            self.last_report = dict(
-                kind="video", file=str(out_file), story=story, consistency=consistency,
-                ambience=bool(ambience), captions_file=str(captions_file) if captions_file else None,
-            )
-            return f"Saved generated video to {out_file}"
-        finally:
-            for tf in temp_files:
-                tf.unlink(missing_ok=True)
-            for kf in temp_keyframes:
-                kf.unlink(missing_ok=True)
+            finally:
+                for tf in temp_files:
+                    tf.unlink(missing_ok=True)
+                for kf in temp_keyframes:
+                    kf.unlink(missing_ok=True)
 
     def tools(self):
         return [
@@ -987,7 +1174,8 @@ class Senses:
             Tool("draw", "Generate an image from a text description.",
                  schema(["prompt"], prompt=("string", "Image description"),
                         width=("integer", "Width px"), height=("integer", "Height px"),
-                        negative_prompt=("string", "Features to avoid"), seed=("integer", "Optional random seed")),
+                        negative_prompt=("string", "Features to avoid"), seed=("integer", "Optional random seed"),
+                        low_memory=("boolean", "Use lower-memory settings for 8 GB / 12 GB laptop GPUs")),
                  self.draw, "write"),
             Tool("edit_image", "Edit an existing image (resize, crop, rotate, grayscale, autocontrast, flip_horizontal, sharpen, enhance, color_grade, restyle).",
                  schema(["path", "operation"], path=("string", "Image path"),
@@ -1011,7 +1199,8 @@ class Senses:
                         ambience=("boolean", "Mix scene-matched ambient soundscape with voiceover ducking"),
                         captions=("boolean", "Write synchronized WebVTT (.vtt) subtitle track"),
                         pace=("string", "auto, fast, cinematic, or slow", {"enum": ["auto", "fast", "cinematic", "slow"]}),
-                        seed=("integer", "Optional random seed")),
+                        seed=("integer", "Optional random seed"),
+                        low_memory=("boolean", "Use lower-memory settings for 8 GB / 12 GB laptop GPUs")),
                  self.generate_video, "write"),
         ]
 
@@ -1027,8 +1216,8 @@ def _play_audio(file):
 
 class Flux:
     """FLUX.1-schnell (Apache-2.0) from a local diffusers folder, 4 steps, prompt-screened."""
-    def __init__(self, folder, device="auto"):
-        self.folder, self.device, self.pipe = Path(folder).expanduser(), device, None
+    def __init__(self, folder, device="auto", offload="auto"):
+        self.folder, self.device, self.offload, self.pipe = Path(folder).expanduser(), device, offload, None
 
     def render(self, prompt, width=768, height=768, seed=None, negative_prompt=None):
         import torch
@@ -1043,8 +1232,21 @@ class Flux:
             for opt in ("enable_vae_tiling", "enable_vae_slicing"):
                 if hasattr(pipe, opt):
                     getattr(pipe, opt)()
-            if dev.type == "cuda" and hasattr(pipe, "enable_model_cpu_offload"):
-                pipe.enable_model_cpu_offload()
+            if dev.type == "cuda":
+                low_vram = False
+                if self.offload == "auto":
+                    try:
+                        low_vram = torch.cuda.get_device_properties(0).total_memory < 10 * 1024**3
+                    except Exception:
+                        low_vram = False
+                if (self.offload == "sequential" or low_vram) and hasattr(pipe, "enable_sequential_cpu_offload"):
+                    pipe.enable_sequential_cpu_offload()
+                elif self.offload != "none" and hasattr(pipe, "enable_model_cpu_offload"):
+                    pipe.enable_model_cpu_offload()
+                else:
+                    pipe.to(dev)
+                    if hasattr(pipe, "enable_attention_slicing"):
+                        pipe.enable_attention_slicing("auto")
             else:
                 pipe.to(dev)
                 if hasattr(pipe, "enable_attention_slicing"):
@@ -1057,6 +1259,10 @@ class Flux:
         buffer = BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()
+
+    def unload(self):
+        self.pipe = None
+        _clear_device_cache()
 
 
 class RemoteImageGen:
@@ -1188,6 +1394,8 @@ class LocalVideoGen:
             buf = BytesIO()
             Image.fromarray(rgb_frames[-1], mode="RGB").save(buf, format="PNG")
             cond_image = buf.getvalue()
+            if len(story["shots"]) > 1:
+                _clear_device_cache()
         self.last_consistency = director.evaluate_video_consistency(shot_lists)
         merged = director.blend_frames(shot_lists, overlap=min(4, max(2, int(fps) // 4)), align_motion=True)
         return encode_frames_mp4(merged, out_file, fps=int(fps), audio_file=audio_file)
