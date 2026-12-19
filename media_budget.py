@@ -21,8 +21,8 @@ import time
 MIB = 1024 * 1024
 GIB = 1024 ** 3
 
-# Vidya 8B (`model.FULL`) geometry: ~8.04B parameters, 32 layers, 8 KV heads, 128 head dim.
-VIDYA_8B_PARAMS = 8_036_569_088
+# Vidya 8B (`model.FULL`) geometry: ~8.05B parameters, 32 layers, 8 KV heads, 128 head dim.
+VIDYA_8B_PARAMS = 8_053_338_112
 VIDYA_8B_KV_BYTES_PER_TOKEN = 32 * 2 * 8 * 128 * 2  # 131,072 bytes/token in FP16
 VIDYA_8B_RUNTIME_OVERHEAD_BYTES = 512 * MIB
 
@@ -91,14 +91,18 @@ def _normalize_profile(profile):
 
 
 def _parse_nvidia_smi(device_index=0):
-    if not shutil.which("nvidia-smi"):
+    smi_bin = shutil.which("nvidia-smi")
+    if not smi_bin or os.path.basename(str(smi_bin)).lower() not in ("nvidia-smi", "nvidia-smi.exe"):
         return None
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=3, check=True,
         )
-        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        stdout = getattr(res, "stdout", None)
+        if not isinstance(stdout, str):
+            return None
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
         if not lines or device_index >= len(lines):
             return None
         parts = [p.strip() for p in lines[device_index].split(",")]

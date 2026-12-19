@@ -139,13 +139,37 @@ class Workspace:
         return "\n".join(rows) or "No recognizable definitions."
 
     def syntax_note(self, full, text):
-        if full.suffix != ".py":
-            return ""
-        try:
-            ast.parse(text)
-            return ""
-        except SyntaxError as exc:
-            return f" Warning: Python syntax error on line {exc.lineno}: {exc.msg}."
+        ext = full.suffix.lower()
+        if ext == ".py":
+            try:
+                ast.parse(text)
+                return ""
+            except SyntaxError as exc:
+                return f" Warning: Python syntax error on line {exc.lineno}: {exc.msg}."
+        if ext == ".json":
+            import json
+            try:
+                json.loads(text)
+                return ""
+            except ValueError as exc:
+                return f" Warning: JSON syntax error: {exc}."
+        if ext == ".js":
+            try:
+                from creator import check_js_syntax
+                res = check_js_syntax(text)
+                if not res["ok"]:
+                    return " Warning: " + "; ".join(res["issues"][:2])
+            except Exception:
+                return ""
+        if ext in (".html", ".htm"):
+            try:
+                from creator import audit_web_project
+                res = audit_web_project(text, kind="auto")
+                if not res["ok"]:
+                    return " Warning: " + "; ".join(res["issues"][:2])
+            except Exception:
+                return ""
+        return ""
 
     def find_symbol(self, name, path="."):
         name = (name or "").strip()

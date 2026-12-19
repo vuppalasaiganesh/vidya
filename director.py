@@ -1511,6 +1511,845 @@ def build_webvtt(story, total_seconds=None):
     return "\n".join(lines)
 
 
+# Deep audio, video & image analysis + procedural music, SFX & SVG graphics ----
+_PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_KS_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], dtype=np.float64)
+_KS_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], dtype=np.float64)
+
+
+def analyze_audio_signal(samples, sample_rate=24000):
+    """Pure-NumPy audio DSP telemetry: loudness, clipping, segments, spectrum, BPM, musical key, and class."""
+    sr = max(1000, int(sample_rate))
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    n = int(arr.size)
+    if n == 0:
+        return dict(
+            duration_sec=0.0, sample_rate=sr, rms_dbfs=-120.0, peak_dbfs=-120.0,
+            crest_factor_db=0.0, clipping_samples=0, silence_ratio=1.0, active_segments=[],
+            spectral_centroid_hz=0.0, spectral_rolloff_hz=0.0,
+            band_energy=dict(sub_bass=0.0, bass=0.0, mid=0.0, presence=0.0, brilliance=0.0),
+            tempo_bpm=None, musical_key=None, classification="silence",
+        )
+    duration = n / float(sr)
+    rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2) + 1e-18))
+    peak = float(np.max(np.abs(arr)))
+    rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 2)
+    peak_db = round(20.0 * math.log10(max(peak, 1e-6)), 2)
+    crest_db = round(max(0.0, peak_db - rms_db), 2)
+    clipping = int(np.sum(np.abs(arr) >= 0.99))
+
+    # 25ms frame RMS envelope for silence detection, active segments, and onset tempo estimation.
+    hop = max(1, int(0.025 * sr))
+    n_frames = max(1, (n + hop - 1) // hop)
+    padded = np.pad(arr, (0, n_frames * hop - n))
+    frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop).astype(np.float64) ** 2, axis=1) + 1e-18)
+    thresh = max(0.015, peak * 0.08)
+    active = frame_rms > thresh
+    silence_ratio = round(float(1.0 - np.mean(active)), 3)
+
+    segments = []
+    in_seg = False
+    seg_start = 0.0
+    for i, flag in enumerate(active):
+        t = i * hop / float(sr)
+        if flag and not in_seg:
+            seg_start = t
+            in_seg = True
+        elif not flag and in_seg:
+            if t - seg_start >= 0.05:
+                segments.append([round(seg_start, 2), round(t, 2)])
+            in_seg = False
+    if in_seg:
+        segments.append([round(seg_start, 2), round(duration, 2)])
+
+    # Global spectrum (capped at 131072 samples for fast deterministic FFT).
+    win_n = min(n, 131072)
+    seg = arr[:win_n].astype(np.float64) * np.hanning(win_n)
+    mag = np.abs(np.fft.rfft(seg))
+    freqs = np.fft.rfftfreq(win_n, d=1.0 / sr)
+    power = mag ** 2
+    tot_pow = float(np.sum(power)) + 1e-18
+    tot_mag = float(np.sum(mag)) + 1e-18
+    centroid = round(float(np.sum(freqs * mag) / tot_mag), 1)
+    cumsum = np.cumsum(power)
+    rolloff_idx = int(np.searchsorted(cumsum, 0.85 * tot_pow))
+    rolloff = round(float(freqs[min(rolloff_idx, len(freqs) - 1)]), 1)
+
+    def _band(lo, hi):
+        mask = (freqs >= lo) & (freqs < hi)
+        return round(float(np.sum(power[mask]) / tot_pow), 3) if np.any(mask) else 0.0
+
+    band_energy = dict(
+        sub_bass=_band(20, 80),
+        bass=_band(80, 250),
+        mid=_band(250, 2000),
+        presence=_band(2000, 6000),
+        brilliance=_band(6000, sr * 0.5),
+    )
+
+    # Tempo (BPM) from half-wave rectified onset envelope autocorrelation over [60, 185] BPM.
+    tempo_bpm = None
+    if duration >= 1.5 and n_frames >= 40 and peak > 0.02:
+        onset = np.maximum(0.0, np.diff(frame_rms, prepend=frame_rms[0]))
+        if float(np.std(onset)) > 1e-6:
+            onset_z = onset - float(np.mean(onset))
+            ac = np.correlate(onset_z, onset_z, mode="full")[len(onset_z) - 1:]
+            fps_env = sr / float(hop)
+            lo_lag = max(2, int(round(fps_env * 60.0 / 185.0)))
+            hi_lag = min(len(ac) - 1, int(round(fps_env * 60.0 / 60.0)))
+            if hi_lag > lo_lag and ac[0] > 1e-12:
+                window = ac[lo_lag:hi_lag + 1]
+                best_rel = int(np.argmax(window))
+                if float(window[best_rel]) > 0.12 * float(ac[0]):
+                    best_lag = lo_lag + best_rel
+                    tempo_bpm = round(60.0 * fps_env / float(best_lag), 1)
+
+    # Musical key via 12-pitch-class chroma folding + Krumhansl-Schmuckler correlation.
+    musical_key = None
+    if peak > 0.015 and tot_pow > 1e-10:
+        chroma = np.zeros(12, dtype=np.float64)
+        valid = (freqs >= 65.0) & (freqs <= 2100.0)
+        if np.any(valid):
+            vf = freqs[valid]
+            vp = power[valid]
+            midi = np.round(69.0 + 12.0 * np.log2(vf / 440.0)).astype(np.int64)
+            pcs = midi % 12
+            for pc in range(12):
+                chroma[pc] = float(np.sum(vp[pcs == pc]))
+            if float(np.sum(chroma)) > 1e-12:
+                c_norm = chroma - chroma.mean()
+                c_std = float(np.std(c_norm))
+                if c_std > 1e-9:
+                    best_r, best_name = -2.0, None
+                    for shift in range(12):
+                        for prof, mode_name in ((_KS_MAJOR, "major"), (_KS_MINOR, "minor")):
+                            p = np.roll(prof, shift)
+                            p_norm = p - p.mean()
+                            r = float(np.dot(c_norm, p_norm) / (c_std * float(np.std(p_norm)) * 12.0))
+                            if r > best_r:
+                                best_r = r
+                                best_name = f"{_PITCH_NAMES[shift]} {mode_name}"
+                    if best_r > 0.2:
+                        musical_key = best_name
+
+    # Lightweight zero-crossing rate & spectral flatness heuristic classification.
+    zcr = float(np.mean(arr[:-1] * arr[1:] < 0)) if n > 1 else 0.0
+    if rms_db < -55.0 or silence_ratio > 0.96:
+        kind = "silence"
+    elif duration < 1.2 and crest_db > 11.0:
+        kind = "percussive_or_sfx"
+    elif tempo_bpm is not None or (musical_key is not None and band_energy["bass"] + band_energy["sub_bass"] > 0.12):
+        kind = "music_or_tonal"
+    elif 0.25 <= band_energy["mid"] <= 0.95 and zcr < 0.25 and silence_ratio >= 0.05:
+        kind = "speech_like"
+    else:
+        kind = "ambient"
+
+    return dict(
+        duration_sec=round(duration, 3),
+        sample_rate=sr,
+        rms_dbfs=rms_db,
+        peak_dbfs=peak_db,
+        crest_factor_db=crest_db,
+        clipping_samples=clipping,
+        silence_ratio=silence_ratio,
+        active_segments=segments[:32],
+        spectral_centroid_hz=centroid,
+        spectral_rolloff_hz=rolloff,
+        band_energy=band_energy,
+        tempo_bpm=tempo_bpm,
+        musical_key=musical_key,
+        classification=kind,
+    )
+
+
+def _rgb_to_hex(rgb):
+    r, g, b = [max(0, min(255, int(round(float(c))))) for c in rgb[:3]]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _rel_luminance_rgb(rgb):
+    def _lin(c):
+        x = max(0.0, min(1.0, float(c) / 255.0))
+        return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+
+def inspect_image_details(png_or_rgb):
+    """Deep offline image/UI/chart inspection: resolution, palette, WCAG contrast, layout zones, and quality."""
+    from PIL import Image
+    from senses import _frame_to_rgb24
+    if isinstance(png_or_rgb, (bytes, bytearray)):
+        img = Image.open(BytesIO(png_or_rgb)).convert("RGB")
+        png_bytes = bytes(png_or_rgb)
+    elif hasattr(png_or_rgb, "convert") and not isinstance(png_or_rgb, np.ndarray):
+        img = png_or_rgb.convert("RGB")
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+    else:
+        arr = _frame_to_rgb24(png_or_rgb)
+        img = Image.fromarray(arr, mode="RGB")
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+    w, h = img.size
+    small = img.resize((min(128, max(16, w)), min(128, max(16, h))))
+    arr = np.asarray(small, dtype=np.float32)
+
+    # Quantized dominant 5-color palette via PIL adaptive median-cut quantizer.
+    qimg = small.quantize(colors=5, method=Image.Quantize.MEDIANCUT)
+    pal = qimg.getpalette() or []
+    counts = sorted((qimg.getcolors() or []), reverse=True)
+    total_px = max(1, small.width * small.height)
+    palette = []
+    for cnt, idx in counts[:5]:
+        base = idx * 3
+        if base + 2 < len(pal):
+            rgb = (pal[base], pal[base + 1], pal[base + 2])
+            palette.append(dict(hex=_rgb_to_hex(rgb), rgb=list(rgb), share=round(cnt / total_px, 3)))
+
+    lums = sorted(_rel_luminance_rgb(p["rgb"]) for p in palette) if palette else [0.0, 1.0]
+    wcag_contrast = round((lums[-1] + 0.05) / (lums[0] + 0.05), 2) if len(lums) >= 2 else 1.0
+
+    # Edge density across layout zones (top bar, left sidebar, center hero) for UI/chart awareness.
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    edges = np.hypot(gx, gy)
+    sh, sw = edges.shape
+    top_band = float(np.mean(edges[:max(1, sh // 6), :]))
+    left_band = float(np.mean(edges[:, :max(1, sw // 5)]))
+    center_zone = float(np.mean(edges[sh // 6:max(sh // 6 + 1, 5 * sh // 6), sw // 5:max(sw // 5 + 1, 4 * sw // 5)]))
+    overall_edges = float(np.mean(edges))
+
+    qa = analyze_image(png_bytes)
+    return dict(
+        width=w,
+        height=h,
+        aspect_ratio=round(w / max(1, h), 3),
+        palette=palette,
+        wcag_contrast_range=wcag_contrast,
+        layout_zones=dict(
+            header_edge_density=round(top_band, 2),
+            sidebar_edge_density=round(left_band, 2),
+            center_edge_density=round(center_zone, 2),
+            overall_edge_density=round(overall_edges, 2),
+        ),
+        quality=qa,
+    )
+
+
+def compare_images_perceptual(img_a, img_b):
+    """Compare two images: MAE, PSNR (dB), structural similarity, palette drift, and changed bounding box."""
+    from PIL import Image
+    from senses import _frame_to_rgb24
+
+    def _to_arr(item):
+        if isinstance(item, (bytes, bytearray)):
+            return np.asarray(Image.open(BytesIO(item)).convert("RGB"), dtype=np.uint8)
+        return _frame_to_rgb24(item)
+
+    a = _to_arr(img_a)
+    b = _to_arr(img_b)
+    if a.shape[:2] != b.shape[:2]:
+        b = np.asarray(Image.fromarray(b, mode="RGB").resize((a.shape[1], a.shape[0])), dtype=np.uint8)
+    fa = a.astype(np.float32)
+    fb = b.astype(np.float32)
+    diff = np.abs(fa - fb)
+    mae = float(np.mean(diff))
+    mse = float(np.mean((fa - fb) ** 2))
+    psnr = 99.0 if mse < 1e-6 else round(10.0 * math.log10((255.0 ** 2) / mse), 2)
+
+    la = 0.299 * fa[:, :, 0] + 0.587 * fa[:, :, 1] + 0.114 * fa[:, :, 2]
+    lb = 0.299 * fb[:, :, 0] + 0.587 * fb[:, :, 1] + 0.114 * fb[:, :, 2]
+    mu_a, mu_b = float(la.mean()), float(lb.mean())
+    va, vb = float(la.var()), float(lb.var())
+    cov = float(np.mean((la - mu_a) * (lb - mu_b)))
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    ssim = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a ** 2 + mu_b ** 2 + c1) * (va + vb + c2))
+    ssim = round(max(0.0, min(1.0, float(ssim))), 4)
+
+    mask = np.mean(diff, axis=2) > 12.0
+    changed_ratio = round(float(np.mean(mask)), 4)
+    changed_box = None
+    if np.any(mask):
+        ys, xs = np.where(mask)
+        h, w = a.shape[:2]
+        changed_box = [
+            round(int(xs.min()) / float(w), 3),
+            round(int(ys.min()) / float(h), 3),
+            round((int(xs.max()) + 1) / float(w), 3),
+            round((int(ys.max()) + 1) / float(h), 3),
+        ]
+    return dict(
+        mae=round(mae, 3),
+        psnr_db=psnr,
+        ssim=ssim,
+        changed_ratio=changed_ratio,
+        changed_box=changed_box,
+        identical=(mae < 0.01),
+    )
+
+
+def analyze_video_frames(timed_frames, duration=None, audio_samples=None, audio_sr=16000):
+    """Offline scene-cut, FFT camera-motion, sharpness, palette, and audio-synced video analysis."""
+    from PIL import Image
+    from senses import _frame_to_rgb24
+    if not timed_frames:
+        return dict(duration_sec=float(duration or 0.0), frame_count=0, scenes=[], frames=[], audio=None)
+
+    parsed = []
+    for ts, item in timed_frames:
+        if isinstance(item, (bytes, bytearray)):
+            arr = np.asarray(Image.open(BytesIO(item)).convert("RGB"), dtype=np.uint8)
+        else:
+            arr = _frame_to_rgb24(item)
+        parsed.append((float(ts), arr))
+    parsed.sort(key=lambda x: x[0])
+
+    frame_rows = []
+    cut_indices = [0]
+    prev_small = None
+    prev_hist = None
+
+    for idx, (ts, arr) in enumerate(parsed):
+        small = np.asarray(Image.fromarray(arr, mode="RGB").resize((96, 64)), dtype=np.float32)
+        luma = 0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]
+        brightness = round(float(luma.mean()) / 255.0, 3)
+        contrast = round(float(luma.std()) / 128.0, 3)
+        gx = np.diff(luma, axis=1)
+        gy = np.diff(luma, axis=0)
+        sharpness = round(float(np.mean(np.abs(gx)) + np.mean(np.abs(gy))) / 40.0, 3)
+        dom_hex = _rgb_to_hex(small.mean(axis=(0, 1)))
+        hist = np.concatenate([np.histogram(small[:, :, c], bins=16, range=(0, 256))[0] for c in range(3)]).astype(np.float32)
+        hist /= max(1.0, float(hist.sum()))
+
+        motion = "static"
+        shift = [0, 0]
+        cut_score = 0.0
+        if prev_small is not None:
+            hist_diff = float(np.sum(np.abs(hist - prev_hist))) * 0.5
+            pix_diff = float(np.mean(np.abs(small - prev_small))) / 255.0
+            cut_score = round(0.6 * hist_diff + 0.4 * pix_diff, 3)
+            dy, dx = _estimate_shift_fft(prev_small.astype(np.uint8), small.astype(np.uint8), max_shift=12)
+            shift = [int(dx), int(dy)]
+            if cut_score >= 0.34:
+                cut_indices.append(idx)
+                motion = "scene_cut"
+            elif abs(dx) >= 2 or abs(dy) >= 2:
+                if abs(dx) >= abs(dy):
+                    motion = "pan_right" if dx > 0 else "pan_left"
+                else:
+                    motion = "tilt_down" if dy > 0 else "tilt_up"
+            elif pix_diff > 0.08:
+                motion = "subject_motion"
+        frame_rows.append(dict(
+            index=idx,
+            timestamp=round(ts, 2),
+            brightness=brightness,
+            contrast=contrast,
+            sharpness=sharpness,
+            dominant_color=dom_hex,
+            cut_score=cut_score,
+            shift_xy=shift,
+            motion=motion,
+        ))
+        prev_small = small
+        prev_hist = hist
+
+    total_dur = float(duration) if duration is not None else (parsed[-1][0] if parsed else 0.0)
+    scenes = []
+    boundaries = cut_indices + [len(parsed)]
+    for s_idx in range(len(boundaries) - 1):
+        lo_i, hi_i = boundaries[s_idx], boundaries[s_idx + 1]
+        chunk = frame_rows[lo_i:hi_i]
+        if not chunk:
+            continue
+        best_frame = max(chunk, key=lambda r: r["sharpness"])
+        motions = [r["motion"] for r in chunk if r["motion"] not in ("static", "scene_cut")]
+        dominant_motion = motions[0] if motions else "static"
+        scenes.append(dict(
+            scene=s_idx + 1,
+            start_sec=chunk[0]["timestamp"],
+            end_sec=chunk[-1]["timestamp"],
+            frame_count=len(chunk),
+            sharpest_timestamp=best_frame["timestamp"],
+            dominant_color=best_frame["dominant_color"],
+            avg_brightness=round(sum(r["brightness"] for r in chunk) / len(chunk), 3),
+            motion=dominant_motion,
+        ))
+
+    audio_info = None
+    if audio_samples is not None and len(audio_samples):
+        audio_info = analyze_audio_signal(audio_samples, sample_rate=audio_sr)
+
+    return dict(
+        duration_sec=round(total_dur, 2),
+        frame_count=len(frame_rows),
+        scene_count=len(scenes),
+        scenes=scenes,
+        frames=frame_rows,
+        audio=audio_info,
+    )
+
+
+def build_contact_sheet(timed_frames, cols=4, thumb_width=320, thumb_height=180):
+    """Build a PNG storyboard grid with timestamp badges for multi-frame visual inspection."""
+    from PIL import Image, ImageDraw
+    from senses import _frame_to_rgb24
+    if not timed_frames:
+        raise ValueError("Provide at least one frame for a contact sheet.")
+    n = len(timed_frames)
+    c = max(1, min(int(cols), n))
+    rows = (n + c - 1) // c
+    tw, th = max(64, int(thumb_width)), max(48, int(thumb_height))
+    pad = 8
+    sheet = Image.new("RGB", (c * tw + (c + 1) * pad, rows * th + (rows + 1) * pad), (16, 18, 24))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (ts, item) in enumerate(timed_frames):
+        if isinstance(item, (bytes, bytearray)):
+            im = Image.open(BytesIO(item)).convert("RGB")
+        else:
+            im = Image.fromarray(_frame_to_rgb24(item), mode="RGB")
+        im = im.resize((tw, th))
+        r_i, c_i = divmod(idx, c)
+        x0 = pad + c_i * (tw + pad)
+        y0 = pad + r_i * (th + pad)
+        sheet.paste(im, (x0, y0))
+        mins, rem = divmod(max(0.0, float(ts)), 60.0)
+        badge = f"{int(mins):02d}:{rem:04.1f}"
+        draw.rectangle([x0 + 6, y0 + 6, x0 + 6 + len(badge) * 7 + 10, y0 + 24], fill=(10, 12, 18))
+        draw.text((x0 + 11, y0 + 9), badge, fill=(240, 248, 255))
+
+    buf = BytesIO()
+    sheet.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_KEY_ROOTS = {
+    "c": 261.63, "c#": 277.18, "db": 277.18, "d": 293.66, "d#": 311.13, "eb": 311.13,
+    "e": 329.63, "f": 349.23, "f#": 369.99, "gb": 369.99, "g": 392.00, "g#": 415.30,
+    "ab": 415.30, "a": 440.00, "a#": 466.16, "bb": 466.16, "b": 493.88,
+}
+
+
+def synthesize_music(prompt_or_style="cinematic", seconds=6.0, bpm=None, key="C", sample_rate=24000, seed=0):
+    """Multi-track procedural music synthesizer (chords, bass, arpeggio, kick/snare/hat) in pure NumPy."""
+    text = str(prompt_or_style or "cinematic").lower()
+    if any(k in text for k in ("chiptune", "8bit", "8-bit", "retro", "arcade", "pixel", "game")):
+        style = "chiptune"
+    elif any(k in text for k in ("synthwave", "cyberpunk", "neon", "electronic", "techno")):
+        style = "synthwave"
+    elif any(k in text for k in ("lofi", "lo-fi", "chill", "study", "coffee")):
+        style = "lofi"
+    elif any(k in text for k in ("upbeat", "happy", "pop", "energetic", "funk", "dance")):
+        style = "upbeat"
+    elif any(k in text for k in ("ambient", "calm", "meditative", "space", "dream")):
+        style = "ambient"
+    else:
+        style = "cinematic"
+
+    presets = {
+        "cinematic": (92, [0, 3, 5, 7, 10], [[0, 3, 7], [8, 12, 15], [3, 7, 10], [10, 14, 17]], False),
+        "lofi": (78, [0, 3, 5, 7, 10], [[0, 3, 7, 10], [5, 8, 12, 15], [10, 14, 17, 20], [7, 10, 14, 17]], True),
+        "synthwave": (114, [0, 2, 3, 7, 8], [[0, 3, 7], [8, 12, 15], [5, 8, 12], [7, 10, 14]], True),
+        "chiptune": (132, [0, 2, 4, 7, 9], [[0, 4, 7], [7, 11, 14], [9, 12, 16], [5, 9, 12]], True),
+        "upbeat": (122, [0, 2, 4, 7, 9], [[0, 4, 7], [5, 9, 12], [9, 12, 16], [7, 11, 14]], True),
+        "ambient": (68, [0, 2, 4, 7, 9], [[0, 4, 7, 11], [5, 9, 12, 16], [9, 12, 16, 19], [7, 11, 14, 19]], False),
+    }
+    def_bpm, scale, prog, has_drums = presets[style]
+    tempo = float(bpm if bpm is not None else def_bpm)
+    tempo = max(55.0, min(190.0, tempo))
+    root_hz = _KEY_ROOTS.get(str(key or "C").strip().lower().split()[0], 261.63)
+    sr = max(8000, int(sample_rate))
+    dur = max(0.5, min(60.0, float(seconds)))
+    n = int(round(dur * sr))
+    t = np.linspace(0.0, n / float(sr), n, endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+
+    beat_sec = 60.0 / tempo
+    bar_sec = beat_sec * 4.0
+    out = np.zeros(n, dtype=np.float32)
+
+    # 1. Polyphonic chord progression + bassline
+    n_bars = max(1, int(math.ceil(dur / bar_sec)))
+    for bar in range(n_bars):
+        i0 = int(round(bar * bar_sec * sr))
+        i1 = min(n, int(round((bar + 1) * bar_sec * sr)))
+        if i1 <= i0:
+            continue
+        seg_t = t[i0:i1] - (bar * bar_sec)
+        chord = prog[bar % len(prog)]
+        env = np.minimum(1.0, seg_t / 0.08) * np.minimum(1.0, np.maximum(0.0, (bar_sec - seg_t) / 0.12))
+        pad = np.zeros(i1 - i0, dtype=np.float32)
+        for semi in chord:
+            f = root_hz * (2.0 ** (semi / 12.0)) * 0.5
+            if style == "chiptune":
+                pad += np.sign(np.sin(2.0 * np.pi * f * seg_t)) * 0.14
+            else:
+                pad += (0.65 * np.sin(2.0 * np.pi * f * seg_t)
+                        + 0.35 * np.sin(2.0 * np.pi * f * 2.003 * seg_t)) * 0.18
+        bass_f = root_hz * (2.0 ** (chord[0] / 12.0)) * 0.25
+        bass = np.sin(2.0 * np.pi * bass_f * seg_t) * (0.28 if style != "ambient" else 0.18)
+        out[i0:i1] += (pad + bass) * env.astype(np.float32)
+
+    # 2. Melodic arpeggio motif on 8th notes
+    step_sec = beat_sec * (0.5 if style in ("chiptune", "synthwave", "upbeat") else 1.0)
+    n_steps = int(math.ceil(dur / step_sec))
+    for step in range(n_steps):
+        if style == "ambient" and step % 2 == 1:
+            continue
+        i0 = int(round(step * step_sec * sr))
+        i1 = min(n, int(round((step + 1) * step_sec * sr)))
+        if i1 <= i0:
+            continue
+        st = t[i0:i1] - (step * step_sec)
+        bar = int((step * step_sec) // bar_sec)
+        chord = prog[bar % len(prog)]
+        semi = chord[step % len(chord)] if step % 3 != 2 else scale[(step + bar) % len(scale)]
+        f = root_hz * (2.0 ** (semi / 12.0))
+        decay = np.exp(-st * (8.0 if style == "chiptune" else 4.5)).astype(np.float32)
+        atk = np.minimum(1.0, st / 0.01).astype(np.float32)
+        if style == "chiptune":
+            wave_s = (2.0 / np.pi) * np.arcsin(np.sin(2.0 * np.pi * f * st))
+        else:
+            wave_s = 0.75 * np.sin(2.0 * np.pi * f * st) + 0.25 * np.sin(2.0 * np.pi * f * 2.0 * st)
+        out[i0:i1] += (wave_s * atk * decay * 0.22).astype(np.float32)
+
+    # 3. Synthesized drums (kick on 1/3, snare on 2/4, 8th hi-hat)
+    if has_drums:
+        n_beats = int(math.ceil(dur / beat_sec))
+        for b in range(n_beats):
+            i0 = int(round(b * beat_sec * sr))
+            # Kick on beats 0, 2
+            if b % 2 == 0 and i0 < n:
+                k_len = min(n - i0, int(0.14 * sr))
+                kt = np.arange(k_len, dtype=np.float32) / float(sr)
+                freq = 140.0 * np.exp(-kt * 26.0) + 42.0
+                phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
+                out[i0:i0 + k_len] += (np.sin(phase) * np.exp(-kt * 16.0) * 0.36).astype(np.float32)
+            # Snare on beats 1, 3
+            if b % 2 == 1 and i0 < n:
+                s_len = min(n - i0, int(0.11 * sr))
+                st = np.arange(s_len, dtype=np.float32) / float(sr)
+                noise = rng.standard_normal(s_len).astype(np.float32)
+                body = np.sin(2.0 * np.pi * 185.0 * st)
+                out[i0:i0 + s_len] += ((0.65 * noise + 0.35 * body) * np.exp(-st * 24.0) * 0.20).astype(np.float32)
+            # Hi-hat on beat & off-beat
+            for sub in (0.0, 0.5):
+                hi0 = int(round((b + sub) * beat_sec * sr))
+                if hi0 < n:
+                    h_len = min(n - hi0, int(0.035 * sr))
+                    ht = np.arange(h_len, dtype=np.float32) / float(sr)
+                    wn = rng.standard_normal(h_len).astype(np.float32)
+                    hp = np.diff(wn, prepend=0.0)
+                    out[hi0:hi0 + h_len] += (hp * np.exp(-ht * 80.0) * 0.08).astype(np.float32)
+
+    fade_in = min(n // 8, int(0.12 * sr))
+    fade_out = min(n // 6, int(0.35 * sr))
+    if fade_in > 0:
+        out[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+    if fade_out > 0:
+        out[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+    return (np.tanh(out * 1.1) * 0.90).astype(np.float32)
+
+
+def synthesize_sfx(effect="coin", duration=None, sample_rate=24000, seed=0):
+    """Synthesize crisp procedural game/UI/cinematic sound effects in pure NumPy."""
+    fx = str(effect or "coin").lower().strip()
+    sr = max(8000, int(sample_rate))
+    defaults = {
+        "coin": 0.28, "jump": 0.26, "laser": 0.30, "explosion": 0.75, "powerup": 0.55,
+        "hit": 0.20, "click": 0.07, "success": 0.50, "error": 0.32, "whoosh": 0.45,
+        "notification": 0.35, "thunder": 1.20,
+    }
+    dur = max(0.05, min(5.0, float(duration if duration is not None else defaults.get(fx, 0.35))))
+    n = int(round(dur * sr))
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+
+    if fx == "coin":
+        split = int(n * 0.28)
+        sig = np.zeros(n, dtype=np.float32)
+        sig[:split] = np.sin(2 * np.pi * 987.77 * t[:split])
+        sig[split:] = np.sin(2 * np.pi * 1318.51 * t[split:])
+        sig *= np.exp(-t * 9.0)
+    elif fx == "jump":
+        freq = 220.0 + 620.0 * (t / dur)
+        phase = 2 * np.pi * np.cumsum(freq) / sr
+        sig = np.sin(phase) * np.exp(-t * 6.5)
+    elif fx == "laser":
+        freq = 1400.0 * np.exp(-t * 9.5) + 120.0
+        phase = 2 * np.pi * np.cumsum(freq) / sr
+        sig = (0.7 * np.sin(phase) + 0.3 * np.sign(np.sin(phase))) * np.exp(-t * 7.0)
+    elif fx in ("explosion", "thunder"):
+        noise = rng.standard_normal(n).astype(np.float32)
+        k = np.ones(18 if fx == "explosion" else 42, dtype=np.float32)
+        k /= k.sum()
+        low = np.convolve(noise, k, mode="same")
+        rumble = np.sin(2 * np.pi * (55.0 if fx == "explosion" else 38.0) * t)
+        sig = (low * 2.2 + 0.4 * rumble) * np.exp(-t * (4.2 if fx == "explosion" else 2.0))
+    elif fx in ("powerup", "success"):
+        notes = [523.25, 659.25, 783.99, 1046.50]
+        seg = max(1, n // len(notes))
+        sig = np.zeros(n, dtype=np.float32)
+        for i, f in enumerate(notes):
+            lo, hi = i * seg, min(n, (i + 1) * seg)
+            st = t[lo:hi] - t[lo]
+            sig[lo:hi] = (0.75 * np.sin(2 * np.pi * f * st) + 0.25 * np.sin(4 * np.pi * f * st)) * np.exp(-st * 5.0)
+    elif fx == "error":
+        freq = np.where(t < dur * 0.5, 220.0, 165.0)
+        phase = 2 * np.pi * np.cumsum(freq) / sr
+        sig = np.tanh(2.0 * np.sin(phase)) * np.exp(-t * 5.5)
+    elif fx == "hit":
+        noise = rng.standard_normal(n).astype(np.float32)
+        sig = (0.55 * noise + 0.45 * np.sin(2 * np.pi * 110.0 * t)) * np.exp(-t * 20.0)
+    elif fx == "click":
+        sig = np.sin(2 * np.pi * 1600.0 * t) * np.exp(-t * 70.0)
+    elif fx == "whoosh":
+        noise = rng.standard_normal(n).astype(np.float32)
+        k = np.ones(16, dtype=np.float32) / 16.0
+        env = np.sin(np.pi * t / dur) ** 1.5
+        sig = np.convolve(noise, k, mode="same") * env * 2.0
+    else:  # notification
+        sig = (0.65 * np.sin(2 * np.pi * 880.0 * t) + 0.35 * np.sin(2 * np.pi * 1320.0 * t)) * np.exp(-t * 8.0)
+
+    peak = float(np.max(np.abs(sig)))
+    if peak > 1e-6:
+        sig = sig * (0.88 / peak)
+    return np.clip(sig, -1.0, 1.0).astype(np.float32)
+
+
+def parse_dialogue_script(script, voices=("af_heart", "am_adam", "bf_emma", "bm_george")):
+    """Parse multi-speaker dialogue lines ('Speaker: text') into (speaker, voice, text) tuples."""
+    if not isinstance(script, str) or not script.strip():
+        raise ValueError("Provide a non-empty dialogue script.")
+    assigned = {}
+    turns = []
+    voice_list = list(voices) or ["af_heart"]
+    for raw in script.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^([A-Za-z0-9 _.-]{1,32}):\s+(.+)$", line)
+        if m:
+            speaker = m.group(1).strip()
+            text = m.group(2).strip()
+        else:
+            speaker = "Narrator"
+            text = line
+        if speaker not in assigned:
+            assigned[speaker] = voice_list[len(assigned) % len(voice_list)]
+        turns.append((speaker, assigned[speaker], text))
+    if not turns:
+        raise ValueError("No speakable dialogue turns found.")
+    return turns
+
+
+def _svg_esc(value):
+    return (
+        str(value or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+
+
+def _sanitize_svg(svg_text):
+    cleaned = re.sub(r"(?is)<script\b[^>]*>.*?</script>", "", str(svg_text))
+    cleaned = re.sub(r"(?i)\bon[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*')", "", cleaned)
+    cleaned = re.sub(r"(?i)javascript:", "", cleaned)
+    return cleaned
+
+
+def _parse_chart_data(data, prompt):
+    items = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            try:
+                items.append((str(k), float(v)))
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(data, list):
+        for idx, row in enumerate(data):
+            if isinstance(row, dict):
+                lbl = str(row.get("label") or row.get("name") or f"Item {idx + 1}")
+                val = row.get("value", row.get("y", 0))
+                try:
+                    items.append((lbl, float(val)))
+                except (TypeError, ValueError):
+                    continue
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                try:
+                    items.append((str(row[0]), float(row[1])))
+                except (TypeError, ValueError):
+                    continue
+    elif isinstance(data, str) and data.strip():
+        for part in re.split(r"[,;\n]+", data.strip()):
+            if ":" in part or "=" in part:
+                k, v = re.split(r"[:=]", part, maxsplit=1)
+                try:
+                    items.append((k.strip(), float(v.strip().rstrip("%"))))
+                except ValueError:
+                    continue
+    if not items:
+        for k, v in re.findall(r"([A-Za-z0-9_ -]{1,20})\s*[:=]\s*(-?\d+(?:\.\d+)?)", str(prompt or "")):
+            items.append((k.strip(), float(v)))
+    if not items:
+        items = [("Q1", 42.0), ("Q2", 68.0), ("Q3", 84.0), ("Q4", 96.0)]
+    return items[:12]
+
+
+def generate_svg_graphic(prompt, kind="auto", data=None, title=None, width=800, height=480):
+    """Generate clean, accessible, XSS-safe SVG charts, flowcharts, icons, logos, sprites, or illustrations."""
+    w = max(120, min(int(width), 2048))
+    h = max(120, min(int(height), 2048))
+    info = analyze_prompt(str(prompt or "Graphic"))
+    clean = info["corrected"]
+    low = clean.lower()
+    k = str(kind or "auto").lower().strip()
+    if k == "auto":
+        if "pie" in low:
+            k = "pie"
+        elif "donut" in low:
+            k = "donut"
+        elif "line" in low and any(w_ in low for w_ in ("chart", "graph", "trend", "metric", "plot")):
+            k = "line"
+        elif data is not None or any(w_ in low for w_ in ("bar chart", "chart", "graph", "plot", "metrics")):
+            k = "bar"
+        elif "->" in str(prompt or "") or any(w_ in low for w_ in ("flowchart", "diagram", "architecture", "pipeline")):
+            k = "flowchart"
+        elif any(w_ in low for w_ in ("sprite", "spaceship", "hero", "monster", "pixel", "game icon")):
+            k = "sprite"
+        elif any(w_ in low for w_ in ("logo", "icon", "badge", "emblem")):
+            k = "logo"
+        else:
+            k = "illustration"
+
+    heading = _svg_esc((title or clean)[:72])
+    palette = ["#38bdf8", "#34d399", "#a78bfa", "#f59e0b", "#f472b6", "#fb7185", "#22d3ee"]
+    body = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img">',
+        f'  <title>{heading}</title>',
+        f'  <desc>{_svg_esc(clean[:200])}</desc>',
+        '  <defs>',
+        '    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">',
+        '      <stop offset="0%" stop-color="#0f172a"/>',
+        '      <stop offset="100%" stop-color="#1e293b"/>',
+        '    </linearGradient>',
+        '    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">',
+        '      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>',
+        '    </marker>',
+        '  </defs>',
+        f'  <rect x="0" y="0" width="{w}" height="{h}" rx="18" fill="url(#bgGrad)"/>',
+        f'  <text x="36" y="46" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="22" font-weight="700">{heading}</text>',
+    ]
+
+    if k in ("bar", "line"):
+        items = _parse_chart_data(data, clean)
+        max_v = max(max(abs(v) for _, v in items), 1.0)
+        pad_l, pad_r, pad_t, pad_b = 64, 36, 78, 66
+        cw, ch = w - pad_l - pad_r, h - pad_t - pad_b
+        for g_i in range(5):
+            gy = pad_t + ch * g_i / 4.0
+            gv = max_v * (1.0 - g_i / 4.0)
+            body.append(f'  <line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="#334155" stroke-dasharray="4 4"/>')
+            body.append(f'  <text x="{pad_l - 10}" y="{gy + 4:.1f}" text-anchor="end" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="12">{gv:.0f}</text>')
+        if k == "bar":
+            slot = cw / max(1, len(items))
+            bw = max(14.0, slot * 0.62)
+            for idx, (lbl, val) in enumerate(items):
+                bh = max(2.0, (max(0.0, val) / max_v) * ch)
+                bx = pad_l + idx * slot + (slot - bw) * 0.5
+                by = pad_t + ch - bh
+                col = palette[idx % len(palette)]
+                body.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="6" fill="{col}"/>')
+                body.append(f'  <text x="{bx + bw * 0.5:.1f}" y="{by - 8:.1f}" text-anchor="middle" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="12">{val:g}</text>')
+                body.append(f'  <text x="{bx + bw * 0.5:.1f}" y="{pad_t + ch + 24:.1f}" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="12">{_svg_esc(lbl[:12])}</text>')
+        else:
+            pts = []
+            for idx, (lbl, val) in enumerate(items):
+                px = pad_l + (cw * idx / max(1, len(items) - 1)) if len(items) > 1 else pad_l + cw * 0.5
+                py = pad_t + ch - (max(0.0, val) / max_v) * ch
+                pts.append((px, py, lbl, val))
+            poly = " ".join(f"{px:.1f},{py:.1f}" for px, py, _, _ in pts)
+            body.append(f'  <polyline fill="none" stroke="#38bdf8" stroke-width="3.5" points="{poly}"/>')
+            for px, py, lbl, val in pts:
+                body.append(f'  <circle cx="{px:.1f}" cy="{py:.1f}" r="6" fill="#34d399" stroke="#0f172a" stroke-width="2"/>')
+                body.append(f'  <text x="{px:.1f}" y="{py - 12:.1f}" text-anchor="middle" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="12">{val:g}</text>')
+                body.append(f'  <text x="{px:.1f}" y="{pad_t + ch + 24:.1f}" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="12">{_svg_esc(lbl[:12])}</text>')
+    elif k in ("pie", "donut"):
+        items = _parse_chart_data(data, clean)
+        total = sum(max(0.0, v) for _, v in items) or 1.0
+        cx, cy = int(w * 0.36), int(h * 0.54)
+        rad = min(w * 0.26, h * 0.34)
+        angle = -math.pi / 2.0
+        for idx, (lbl, val) in enumerate(items):
+            frac = max(0.0, val) / total
+            nxt = angle + frac * 2.0 * math.pi
+            x1, y1 = cx + rad * math.cos(angle), cy + rad * math.sin(angle)
+            x2, y2 = cx + rad * math.cos(nxt), cy + rad * math.sin(nxt)
+            large = 1 if frac > 0.5 else 0
+            col = palette[idx % len(palette)]
+            if frac >= 0.999:
+                body.append(f'  <circle cx="{cx}" cy="{cy}" r="{rad:.1f}" fill="{col}"/>')
+            else:
+                body.append(f'  <path d="M {cx} {cy} L {x1:.1f} {y1:.1f} A {rad:.1f} {rad:.1f} 0 {large} 1 {x2:.1f} {y2:.1f} Z" fill="{col}"/>')
+            ly = 96 + idx * 30
+            lx = int(w * 0.66)
+            body.append(f'  <rect x="{lx}" y="{ly - 12}" width="14" height="14" rx="3" fill="{col}"/>')
+            body.append(f'  <text x="{lx + 22}" y="{ly}" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="14">{_svg_esc(lbl[:18])}: {val:g} ({frac * 100:.0f}%)</text>')
+            angle = nxt
+        if k == "donut":
+            body.append(f'  <circle cx="{cx}" cy="{cy}" r="{rad * 0.54:.1f}" fill="#131c31"/>')
+    elif k == "flowchart":
+        raw_nodes = [p.strip() for p in re.split(r"->|=>|→", str(prompt or "")) if p.strip()]
+        if len(raw_nodes) < 2:
+            raw_nodes = ["Input", "Analyze", "Generate", "Verify", "Deliver"]
+        raw_nodes = raw_nodes[:6]
+        n = len(raw_nodes)
+        gap = 28
+        margin = 36
+        bw = (w - 2 * margin - gap * (n - 1)) / max(1, n)
+        bh = 86
+        by = (h - bh) / 2.0 + 14
+        for idx, label in enumerate(raw_nodes):
+            bx = margin + idx * (bw + gap)
+            col = palette[idx % len(palette)]
+            body.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="12" fill="#1e293b" stroke="{col}" stroke-width="2.5"/>')
+            body.append(f'  <text x="{bx + bw * 0.5:.1f}" y="{by + bh * 0.54:.1f}" text-anchor="middle" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="14" font-weight="600">{_svg_esc(label[:20])}</text>')
+            if idx < n - 1:
+                x1, x2 = bx + bw + 3, bx + bw + gap - 3
+                ym = by + bh * 0.5
+                body.append(f'  <line x1="{x1:.1f}" y1="{ym:.1f}" x2="{x2:.1f}" y2="{ym:.1f}" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrow)"/>')
+    elif k == "sprite":
+        cx, cy = w / 2.0, h / 2.0 + 12
+        body.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{min(w, h) * 0.30:.1f}" fill="#38bdf8" fill-opacity="0.12"/>')
+        body.append(f'  <polygon points="{cx:.1f},{cy - 84:.1f} {cx + 68:.1f},{cy + 58:.1f} {cx:.1f},{cy + 28:.1f} {cx - 68:.1f},{cy + 58:.1f}" fill="#38bdf8" stroke="#f8fafc" stroke-width="3"/>')
+        body.append(f'  <circle cx="{cx:.1f}" cy="{cy - 10:.1f}" r="18" fill="#0f172a" stroke="#34d399" stroke-width="3"/>')
+        body.append(f'  <polygon points="{cx - 18:.1f},{cy + 46:.1f} {cx:.1f},{cy + 88:.1f} {cx + 18:.1f},{cy + 46:.1f}" fill="#f59e0b"/>')
+    elif k == "logo":
+        cx, cy = w / 2.0, h / 2.0 + 10
+        r = min(w, h) * 0.27
+        body.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="none" stroke="#38bdf8" stroke-width="8"/>')
+        body.append(f'  <polygon points="{cx:.1f},{cy - r * 0.72:.1f} {cx + r * 0.65:.1f},{cy + r * 0.52:.1f} {cx - r * 0.65:.1f},{cy + r * 0.52:.1f}" fill="#34d399" fill-opacity="0.85"/>')
+        initials = "".join(word[0].upper() for word in re.findall(r"[A-Za-z]+", clean)[:2]) or "VD"
+        body.append(f'  <text x="{cx:.1f}" y="{cy + 14:.1f}" text-anchor="middle" fill="#0f172a" font-family="system-ui,sans-serif" font-size="38" font-weight="800">{_svg_esc(initials)}</text>')
+    else:
+        # Layered geometric illustration (sky glow, horizon mountains/waves, hero emblem)
+        body.append(f'  <circle cx="{w * 0.76:.1f}" cy="{h * 0.28:.1f}" r="{min(w, h) * 0.14:.1f}" fill="#f59e0b" fill-opacity="0.85"/>')
+        body.append(f'  <path d="M 0 {h * 0.76:.1f} L {w * 0.24:.1f} {h * 0.42:.1f} L {w * 0.48:.1f} {h * 0.70:.1f} L {w * 0.72:.1f} {h * 0.36:.1f} L {w} {h * 0.68:.1f} L {w} {h} L 0 {h} Z" fill="#1e3a5f"/>')
+        body.append(f'  <path d="M 0 {h * 0.84:.1f} Q {w * 0.25:.1f} {h * 0.70:.1f} {w * 0.5:.1f} {h * 0.82:.1f} T {w} {h * 0.78:.1f} L {w} {h} L 0 {h} Z" fill="#0f766e"/>')
+
+    body.append("</svg>")
+    return _sanitize_svg("\n".join(body))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)

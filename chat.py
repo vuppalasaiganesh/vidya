@@ -491,17 +491,52 @@ class Handler(BaseHTTPRequestHandler):
                 mode = body.get("mode", "general")
                 seconds = body.get("seconds", 12)
                 if (not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 4000
-                        or mode not in ("general", "image", "video")
+                        or mode not in ("general", "image", "video", "audio", "website", "game")
                         or type(seconds) is not int or not 1 <= seconds <= 60):
-                    return self.error("Send prompt (1-4000 chars), mode general|image|video and optional seconds 1-60.")
+                    return self.error("Send prompt (1-4000 chars), mode general|image|video|audio|website|game and optional seconds 1-60.")
                 import director
                 if mode == "video":
                     result = director.plan_story(prompt, seconds=seconds, narration=body.get("narration"))
                 elif mode == "image":
                     result = director.build_visual_spec(prompt)
+                elif mode == "audio":
+                    info = director.analyze_prompt(prompt)
+                    result = dict(kind="audio", seconds=seconds, **info)
+                elif mode == "website":
+                    import creator
+                    result = creator.plan_website(prompt, archetype=body.get("subtype", "auto"))
+                elif mode == "game":
+                    import creator
+                    result = creator.plan_game(prompt, genre=body.get("subtype", "auto"))
                 else:
                     result = director.analyze_prompt(prompt)
                 return self.reply(result)
+            if self.path == "/creator/build":
+                if STOP_FILE.exists():
+                    return self.error("Vidya is paused by the stop file.", 403)
+                kind = body.get("kind", "website")
+                prompt = body.get("prompt")
+                subtype = body.get("subtype", "auto")
+                bundle = body.get("bundle", "single")
+                if (kind not in ("website", "game") or not isinstance(prompt, str)
+                        or not 0 < len(prompt.strip()) <= 4000 or bundle not in ("single", "multifile")):
+                    return self.error("Send kind website|game, prompt (1-4000 chars), and optional subtype and bundle single|multifile.")
+                import creator
+                try:
+                    if kind == "website":
+                        res = creator.create_website(prompt, archetype=subtype, bundle=bundle)
+                    else:
+                        res = creator.create_game(prompt, genre=subtype, bundle=bundle)
+                except ValueError as exc:
+                    return self.error(str(exc), 403 if "Refused" in str(exc) or "won't help" in str(exc) else 400)
+                return self.reply(dict(spec=res["spec"], html=res["html"], files=res["files"], audit=res["audit"]))
+            if self.path == "/creator/audit":
+                html = body.get("html")
+                kind = body.get("kind", "auto")
+                if not isinstance(html, str) or not 0 < len(html.strip()) <= 200000 or kind not in ("auto", "website", "game"):
+                    return self.error("Send html (1-200000 chars) and optional kind auto|website|game.")
+                import creator
+                return self.reply(creator.audit_web_project(html, kind=kind))
             if self.path == "/art":
                 if not self.server.lock.acquire(blocking=False):
                     return self.error("Wait for the current operation.", 429)

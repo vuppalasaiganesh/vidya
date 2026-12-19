@@ -45,11 +45,27 @@ def cmd_doctor(_args):
 
 
 def cmd_docs(args):
-    from documents import DocumentReader, extract_document
+    from documents import DocumentReader, analyze_dataset, analyze_document, compare_documents, extract_document, extract_tables
     if args.action == "read":
         doc = extract_document(args.target)
         print(f"[{doc['name']} | {doc['format']} | {doc['chars']} chars]\n")
         print(doc["text"][:args.limit])
+        return 0
+    if args.action == "analyze":
+        print(json.dumps(analyze_document(args.target), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "tables":
+        tables = extract_tables(args.target)
+        out = dict(table_count=len(tables), tables=tables)
+        if tables:
+            out["profile"] = analyze_dataset(args.target)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "compare":
+        other = args.second or args.query
+        if not other:
+            raise SystemExit("Provide a second document path via --second or positional argument.")
+        print(json.dumps(compare_documents(args.target, other), indent=2, ensure_ascii=False))
         return 0
     if args.action == "search":
         reader = DocumentReader([args.target])
@@ -119,13 +135,42 @@ def cmd_workflow(args):
 
 def cmd_media(args):
     from senses import Senses
-    s = Senses([Path.cwd()], out=args.out)
+    target_path = Path(args.target).expanduser()
+    folders = [Path.cwd()]
+    if target_path.exists():
+        folders.append(target_path.resolve().parent)
+    s = Senses(folders, out=args.out)
     if args.action == "speak":
         print(s.speak(args.target, voice=args.voice, play=args.play))
     elif args.action == "edit":
         print(s.edit_image(args.target, args.operation, width=args.width, height=args.height))
     elif args.action == "video":
         print(s.generate_video(args.target, seconds=args.seconds, image_path=args.image, narration=args.narration))
+    elif args.action == "analyze":
+        print(s.analyze_media(args.target))
+    elif args.action == "audio":
+        print(s.generate_audio(args.target, kind=args.kind or "music", seconds=args.seconds, bpm=args.bpm, key=args.key or "C"))
+    elif args.action == "dialogue":
+        print(s.speak_dialogue(args.target, music_style=args.style))
+    elif args.action == "svg":
+        print(s.generate_svg(args.target, kind=args.kind or "auto"))
+    elif args.action == "motion":
+        print(s.generate_motion_video(args.target, seconds=args.seconds, style=args.style or "kinetic"))
+    return 0
+
+
+def cmd_create(args):
+    from creator import audit_web_project, create_game, create_website
+    bundle = "multifile" if args.multifile else "single"
+    out_dir = args.out or Path("~/.vidya/creations")
+    if args.action == "website":
+        res = create_website(args.target, archetype=args.kind or "auto", bundle=bundle, out_dir=out_dir)
+        print(json.dumps(dict(path=res["path"], spec=res["spec"], audit=res["audit"]), indent=2, ensure_ascii=False))
+    elif args.action == "game":
+        res = create_game(args.target, genre=args.kind or "auto", bundle=bundle, out_dir=out_dir)
+        print(json.dumps(dict(path=res["path"], spec=res["spec"], audit=res["audit"]), indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(audit_web_project(args.target, kind=args.kind or "auto"), indent=2, ensure_ascii=False))
     return 0
 
 
@@ -171,10 +216,11 @@ def build_parser():
 
     sub.add_parser("doctor", help="Check installed engines, tools, and credentials").set_defaults(func=cmd_doctor)
 
-    d = sub.add_parser("docs", help="Read, list, or search any document format")
-    d.add_argument("action", choices=["read", "list", "search"])
+    d = sub.add_parser("docs", help="Read, list, search, analyze, profile tables, or compare documents")
+    d.add_argument("action", choices=["read", "list", "search", "analyze", "tables", "compare"])
     d.add_argument("target", help="File or folder path")
-    d.add_argument("query", nargs="?", default="", help="Search query (for search)")
+    d.add_argument("query", nargs="?", default="", help="Search query or second file path for compare")
+    d.add_argument("--second", help="Second file path when action is compare")
     d.add_argument("--limit", type=int, default=8000)
     d.set_defaults(func=cmd_docs)
 
@@ -200,12 +246,16 @@ def build_parser():
     w.add_argument("--plugins", help="Plugin manifest path")
     w.set_defaults(func=cmd_workflow)
 
-    m = sub.add_parser("media", help="Speak, edit images, or generate videos")
-    m.add_argument("action", choices=["speak", "edit", "video"])
-    m.add_argument("target", help="Text, image path, or video prompt")
+    m = sub.add_parser("media", help="Speak, dialogue, music/SFX, SVG, edit images, analyze media, or generate videos")
+    m.add_argument("action", choices=["speak", "edit", "video", "analyze", "audio", "dialogue", "svg", "motion"])
+    m.add_argument("target", help="Text, media path, or prompt")
     m.add_argument("--voice")
     m.add_argument("--play", action="store_true")
     m.add_argument("--operation", default="autocontrast")
+    m.add_argument("--kind", help="Subtype: music|sfx|ambience or bar|line|pie|flowchart|sprite|logo")
+    m.add_argument("--style", help="Motion style (kinetic|chart|waveform) or dialogue music style")
+    m.add_argument("--bpm", type=float)
+    m.add_argument("--key", default="C")
     m.add_argument("--width", type=int)
     m.add_argument("--height", type=int)
     m.add_argument("--seconds", type=int, default=4)
@@ -213,6 +263,14 @@ def build_parser():
     m.add_argument("--narration", help="Optional spoken narration for video")
     m.add_argument("--out", type=Path)
     m.set_defaults(func=cmd_media)
+
+    cr = sub.add_parser("create", help="Create or audit interactive websites, web apps, and HTML5 Canvas games")
+    cr.add_argument("action", choices=["website", "game", "audit"])
+    cr.add_argument("target", help="Prompt describing the website/game, or path to audit")
+    cr.add_argument("--kind", help="Website archetype, game genre, or audit kind")
+    cr.add_argument("--multifile", action="store_true", help="Scaffold a multi-file project folder")
+    cr.add_argument("--out", type=Path, help="Output directory")
+    cr.set_defaults(func=cmd_create)
 
     b = sub.add_parser("browse", help="Launch a remote browser with live takeover UI")
     b.add_argument("--endpoint", help="Existing CDP/Playwright WebSocket URL")

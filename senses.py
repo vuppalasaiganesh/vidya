@@ -321,7 +321,7 @@ class Senses:
         self.video_gen = video_gen
         self.brain = brain
         self.voice = speech_voice or "af_heart"
-        self.out = Path(out or "~/.vidya/media").expanduser()
+        self.out = Path(out or "~/.vidya/media").expanduser().resolve()
         self.out.mkdir(parents=True, exist_ok=True)
         self._tts_pipelines = {}
         self._tts_lock = threading.Lock()
@@ -535,18 +535,27 @@ class Senses:
         return raw
 
     def watch_video(self, path, question="Describe what happens frame by frame.", frames=8,
-                    mode="uniform", start_sec=0.0, end_sec=None, dedupe=False):
+                    mode="uniform", start_sec=0.0, end_sec=None, dedupe=False,
+                    include_telemetry=False, contact_sheet=False):
         video = self.path(path)
-        if not self.media:
+        if not self.media and not include_telemetry:
             return "No vision model configured (start with --vision-model)."
         n_frames = max(2, min(int(frames), 32))
         duration, shots, tmp = self.frames(video, n_frames, mode=mode, start_sec=start_sec, end_sec=end_sec)
-        with self.budget.heavy_job("vision"):
+        timed_raw = []
+        sheet_path = None
+        telemetry = None
+        ctx = self.budget.heavy_job("vision") if self.media else nullcontext()
+        with ctx:
             try:
                 notes = []
                 prev_sig = None
                 for at, f in shots:
                     raw = f.read_bytes()
+                    if include_telemetry or contact_sheet:
+                        timed_raw.append((at, raw))
+                    if not self.media:
+                        continue
                     if dedupe:
                         try:
                             from PIL import Image
@@ -560,18 +569,43 @@ class Senses:
                     notes.append(f"[{_fmt_ts(at)}] {self.media.describe(raw, question)['text']}")
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+            audio_arr = None
             speech = ""
-            if getattr(self.media, "speech", None):
+            if getattr(self.media, "speech", None) or include_telemetry:
                 try:
                     start = max(0., float(start_sec or 0))
                     end = min(duration, float(end_sec) if end_sec is not None else duration, start+60)
                     if end > start:
                         raw = self.audio_samples(video, end-start, start)
-                        self.budget.touch_model("speech")
-                        speech = f"\nSpeech [{_fmt_ts(start)}–{_fmt_ts(end)}]: " + self.media.transcribe(raw)["text"]
+                        if include_telemetry and raw:
+                            audio_arr = np.frombuffer(raw, dtype="<f4").copy()
+                        if getattr(self.media, "speech", None):
+                            self.budget.touch_model("speech")
+                            speech = f"\nSpeech [{_fmt_ts(start)}–{_fmt_ts(end)}]: " + self.media.transcribe(raw)["text"]
                 except Exception as exc:
-                    speech = f"\n(No speech transcribed: {exc})"
-        return f"Video ({duration:.1f}s, {len(notes)} frames, mode={mode}):\n" + "\n".join(notes) + speech
+                    if getattr(self.media, "speech", None):
+                        speech = f"\n(No speech transcribed: {exc})"
+        if contact_sheet and timed_raw:
+            import director
+            sheet_png = director.build_contact_sheet(timed_raw)
+            sheet_path = self.out / f"sheet-{uuid.uuid4().hex[:12]}.png"
+            sheet_path.write_bytes(sheet_png)
+        if include_telemetry and timed_raw:
+            import director
+            telemetry = director.analyze_video_frames(timed_raw, duration=duration, audio_samples=audio_arr, audio_sr=16000)
+            self.last_report = dict(
+                kind="video_analysis", file=str(video), telemetry=telemetry,
+                contact_sheet=str(sheet_path) if sheet_path else None,
+            )
+            if not notes:
+                notes = [
+                    f"[Scene {sc['scene']} {_fmt_ts(sc['start_sec'])}–{_fmt_ts(sc['end_sec'])}] "
+                    f"motion={sc['motion']} brightness={sc['avg_brightness']} color={sc['dominant_color']} "
+                    f"sharpest={_fmt_ts(sc['sharpest_timestamp'])}"
+                    for sc in telemetry["scenes"]
+                ]
+        extra = f"\nContact sheet: {sheet_path}" if sheet_path else ""
+        return f"Video ({duration:.1f}s, {len(notes)} frames, mode={mode}):\n" + "\n".join(notes) + speech + extra
 
     def inspect_frame(self, path, timestamp_sec, question="Describe every detail and visible text in this frame."):
         video = self.path(path)
@@ -698,10 +732,16 @@ class Senses:
                 path.unlink(missing_ok=True)
 
     def draw(self, prompt, width=768, height=768, seed=None, negative_prompt=None, retries=2, auto_fix=True,
-             low_memory=False):
+             low_memory=False, aspect=None):
         import director
         if BLOCKED_IMAGE.search(str(prompt or "")):
             return "Refused: that image request is not allowed."
+        aspect_presets = {
+            "1:1": (768, 768), "16:9": (896, 512), "9:16": (512, 896),
+            "4:3": (768, 576), "3:4": (576, 768), "21:9": (1024, 448),
+        }
+        if aspect and str(aspect).strip() in aspect_presets:
+            width, height = aspect_presets[str(aspect).strip()]
         if auto_fix:
             spec = director.build_visual_spec(prompt, brain=self.brain, negative_prompt=negative_prompt)
             if BLOCKED_IMAGE.search(spec["corrected"]) or BLOCKED_IMAGE.search(spec["enhanced"]):
@@ -804,9 +844,9 @@ class Senses:
         return f"Saved image to {file}"
 
     def edit_image(self, path, operation, width=None, height=None, grayscale=False, rotate=0,
-                   prompt=None, preset="cinematic", box=None):
+                   prompt=None, preset="cinematic", box=None, extra_paths=None):
         src = self.path(path)
-        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+        from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
         img = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
         op = str(operation).lower().strip()
         if op == "resize" and (width or height):
@@ -863,6 +903,51 @@ class Senses:
                 arr[:, :, 0] = np.clip(arr[:, :, 0] + 0.05 * luma - 0.02 * (1.0 - luma), 0.0, 1.0)
                 arr[:, :, 2] = np.clip(arr[:, :, 2] + 0.05 * (1.0 - luma) - 0.02 * luma, 0.0, 1.0)
             img = Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+        elif op == "remove_background":
+            arr = np.asarray(img, dtype=np.float32)
+            # Sample image border pixels to estimate the backdrop color and build a soft alpha matte.
+            border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+            bg = np.median(border, axis=0)
+            dist = np.linalg.norm(arr - bg[None, None, :], axis=2)
+            alpha = np.clip((dist - 22.0) / 28.0, 0.0, 1.0)
+            rgba = np.dstack([arr.astype(np.uint8), (alpha * 255.0).astype(np.uint8)])
+            img = Image.fromarray(rgba, mode="RGBA")
+        elif op == "overlay_text":
+            caption = str(prompt or "Vidya").strip()[:160]
+            rgba = img.convert("RGBA")
+            bar_h = max(36, int(rgba.height * 0.14))
+            overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(overlay)
+            d.rectangle([0, rgba.height - bar_h, rgba.width, rgba.height], fill=(10, 14, 24, 196))
+            d.text((16, rgba.height - bar_h + max(8, (bar_h - 14) // 2)), caption, fill=(248, 250, 252, 255))
+            img = Image.alpha_composite(rgba, overlay).convert("RGB")
+        elif op == "vignette":
+            arr = np.asarray(img, dtype=np.float32)
+            h_i, w_i = arr.shape[:2]
+            yy, xx = np.mgrid[0:h_i, 0:w_i]
+            nx = (xx - w_i * 0.5) / max(1.0, w_i * 0.5)
+            ny = (yy - h_i * 0.5) / max(1.0, h_i * 0.5)
+            rad = np.sqrt(nx * nx + ny * ny)
+            mask = np.clip(1.0 - 0.55 * np.maximum(0.0, rad - 0.45) ** 1.6, 0.25, 1.0)
+            img = Image.fromarray(np.clip(arr * mask[:, :, None], 0, 255).astype(np.uint8), mode="RGB")
+        elif op == "pixelate":
+            block = max(4, min(64, int(width or 12)))
+            small = img.resize((max(4, img.width // block), max(4, img.height // block)), Image.Resampling.BILINEAR)
+            img = small.resize((img.width, img.height), Image.Resampling.NEAREST)
+        elif op == "collage":
+            items = [img]
+            for extra in list(extra_paths or [])[:8]:
+                items.append(ImageOps.exif_transpose(Image.open(self.path(extra))).convert("RGB"))
+            cols = max(1, min(3, math.ceil(math.sqrt(len(items)))))
+            rows = (len(items) + cols - 1) // cols
+            tw = max(64, min(1024, int(width or 320)))
+            th = max(64, min(1024, int(height or 240)))
+            pad = 8
+            canvas = Image.new("RGB", (cols * tw + (cols + 1) * pad, rows * th + (rows + 1) * pad), (15, 23, 42))
+            for idx, tile in enumerate(items):
+                r_i, c_i = divmod(idx, cols)
+                canvas.paste(ImageOps.fit(tile, (tw, th)), (pad + c_i * (tw + pad), pad + r_i * (th + pad)))
+            img = canvas
         elif op == "restyle":
             import director
             req = str(prompt or "").strip()
@@ -889,7 +974,8 @@ class Senses:
         else:
             raise ValueError(
                 "Supported edit operations: resize, crop, rotate, grayscale, autocontrast, "
-                "flip_horizontal, sharpen, enhance, color_grade, restyle."
+                "flip_horizontal, sharpen, enhance, color_grade, remove_background, overlay_text, "
+                "vignette, pixelate, collage, restyle."
             )
         file = self.out / f"edited-{uuid.uuid4().hex[:12]}.png"
         img.save(file, format="PNG")
@@ -1148,6 +1234,242 @@ class Senses:
                 for kf in temp_keyframes:
                     kf.unlink(missing_ok=True)
 
+    def analyze_media(self, path, question=None, frames=8, compare_path=None):
+        """Universal deep inspector for image, audio, or video files (works offline + enriches with VLM/Whisper)."""
+        import director
+        src = self.path(path)
+        ext = src.suffix.lower()
+        img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+        aud_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aiff", ".aac"}
+        vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+
+        if ext in img_exts:
+            raw = src.read_bytes()
+            report = dict(modality="image", file=str(src), **director.inspect_image_details(raw))
+            if compare_path:
+                other = self.path(compare_path).read_bytes()
+                report["comparison"] = director.compare_images_perceptual(raw, other)
+            if self.media and getattr(self.media, "vision", None):
+                with self.budget.heavy_job("vision"):
+                    report["vision"] = self.media.describe(raw, question or "Describe this image, layout, and visible text.")["text"]
+            self.last_report = report
+            return json.dumps(report, ensure_ascii=False, indent=2)
+
+        if ext in aud_exts:
+            sr = 24000
+            if ext == ".wav":
+                try:
+                    with wave.open(str(src), "rb") as wf:
+                        sr = wf.getframerate() or 24000
+                except (wave.Error, OSError):
+                    sr = 24000
+            samples = _load_mono_audio(src, sample_rate=sr)
+            report = dict(modality="audio", file=str(src), **director.analyze_audio_signal(samples, sample_rate=sr))
+            if self.media and getattr(self.media, "speech", None):
+                try:
+                    raw16 = self.audio_samples(src)
+                    with self.budget.heavy_job("speech"):
+                        report["transcript"] = self.media.transcribe(raw16)["text"]
+                except Exception as exc:
+                    report["transcript_note"] = str(exc)
+            self.last_report = report
+            return json.dumps(report, ensure_ascii=False, indent=2)
+
+        if ext in vid_exts:
+            n_frames = max(2, min(int(frames), 24))
+            duration, shots, tmp = self.frames(src, n_frames, mode="uniform")
+            timed = []
+            try:
+                for at, f in shots:
+                    timed.append((at, f.read_bytes()))
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            audio_arr = None
+            transcript = None
+            if shutil.which("ffmpeg"):
+                try:
+                    raw16 = self.audio_samples(src, seconds=min(60, max(1, int(math.ceil(duration)))))
+                    if raw16:
+                        audio_arr = np.frombuffer(raw16, dtype="<f4").copy()
+                        if self.media and getattr(self.media, "speech", None):
+                            with self.budget.heavy_job("speech"):
+                                transcript = self.media.transcribe(raw16)["text"]
+                except Exception:
+                    pass
+            telemetry = director.analyze_video_frames(timed, duration=duration, audio_samples=audio_arr, audio_sr=16000)
+            sheet_file = None
+            if timed:
+                sheet_file = self.out / f"sheet-{uuid.uuid4().hex[:12]}.png"
+                sheet_file.write_bytes(director.build_contact_sheet(timed))
+            vlm_notes = None
+            if self.media and getattr(self.media, "vision", None) and timed:
+                with self.budget.heavy_job("vision"):
+                    vlm_notes = [
+                        dict(timestamp=round(at, 2), text=self.media.describe(raw, question or "Summarize this frame.")["text"])
+                        for at, raw in timed[:6]
+                    ]
+            report = dict(
+                modality="video", file=str(src), contact_sheet=str(sheet_file) if sheet_file else None,
+                transcript=transcript, vision_notes=vlm_notes, **telemetry,
+            )
+            self.last_report = report
+            return json.dumps(report, ensure_ascii=False, indent=2)
+
+        raise ValueError(f"Unsupported media file type: {ext or 'unknown'}")
+
+    def generate_audio(self, prompt, kind="music", seconds=6.0, bpm=None, key="C", effect=None, seed=0):
+        """Synthesize procedural music tracks, game/UI SFX, or ambient soundscapes to a 24 kHz WAV file."""
+        import director
+        if BLOCKED_IMAGE.search(str(prompt or "")):
+            return "Refused: that audio request is not allowed."
+        k = str(kind or "music").lower().strip()
+        if k == "sfx":
+            fx_name = effect or str(prompt or "coin").strip().split()[0].lower()
+            samples = director.synthesize_sfx(fx_name, duration=seconds if seconds != 6.0 else None, sample_rate=24000, seed=seed)
+        elif k == "ambience":
+            samples = director.synthesize_soundscape(prompt, seconds=max(1.0, min(60.0, float(seconds))), sample_rate=24000, seed=seed)
+        else:
+            samples = director.synthesize_music(prompt, seconds=max(1.0, min(60.0, float(seconds))),
+                                                bpm=bpm, key=key, sample_rate=24000, seed=seed)
+        out_file = _write_mono_wav(self.out / f"audio-{k}-{uuid.uuid4().hex[:12]}.wav", samples, sample_rate=24000)
+        self.last_report = dict(kind="audio", mode=k, file=str(out_file),
+                                analysis=director.analyze_audio_signal(samples, sample_rate=24000))
+        return f"Saved audio to {out_file}"
+
+    def speak_dialogue(self, script, ambience=False, music_style=None, speed=1.0):
+        """Synthesize a multi-speaker podcast or dialogue script with distinct voices and optional ducked music bed."""
+        import director
+        turns = director.parse_dialogue_script(script)
+        sr = 24000
+        pause = np.zeros(int(0.28 * sr), dtype=np.float32)
+        parts = []
+        temps = []
+        try:
+            for speaker, voice, line in turns:
+                saved = self.speak(line, voice=voice, play=False, speed=speed)
+                if not saved.startswith("Saved speech to "):
+                    continue
+                p = Path(saved.removeprefix("Saved speech to ").strip())
+                temps.append(p)
+                arr = _load_mono_audio(p, sample_rate=sr)
+                if arr.size:
+                    parts.append(arr)
+                    parts.append(pause)
+            if not parts:
+                raise RuntimeError("No dialogue audio segments could be synthesized.")
+            voice_track = np.concatenate(parts[:-1]) if len(parts) > 1 else parts[0]
+            total_sec = voice_track.size / float(sr)
+            if music_style:
+                bed = director.synthesize_music(music_style, seconds=total_sec + 0.5, sample_rate=sr) * 0.22
+                master = director.mix_audio_tracks(voice_track, bed, sample_rate=sr, duck_db=-12.0)
+            elif ambience:
+                bed = director.synthesize_soundscape(script, seconds=total_sec + 0.5, sample_rate=sr)
+                master = director.mix_audio_tracks(voice_track, bed, sample_rate=sr, duck_db=-11.0)
+            else:
+                master = np.clip(voice_track, -1.0, 1.0)
+            out_file = _write_mono_wav(self.out / f"dialogue-{uuid.uuid4().hex[:12]}.wav", master, sample_rate=sr)
+        finally:
+            for tf in temps:
+                tf.unlink(missing_ok=True)
+        self.last_report = dict(kind="dialogue", file=str(out_file), turns=len(turns), duration_sec=round(master.size / float(sr), 2))
+        return f"Saved dialogue audio to {out_file}"
+
+    def generate_svg(self, prompt, kind="auto", data=None, title=None, width=800, height=480):
+        """Generate clean, accessible, XSS-safe vector SVG charts, flowcharts, logos, sprites, or illustrations."""
+        import director
+        if BLOCKED_IMAGE.search(str(prompt or "")):
+            return "Refused: that SVG request is not allowed."
+        svg = director.generate_svg_graphic(prompt, kind=kind, data=data, title=title, width=width, height=height)
+        file = self.out / f"graphic-{uuid.uuid4().hex[:12]}.svg"
+        file.write_text(svg, encoding="utf-8")
+        self.last_report = dict(kind="svg", file=str(file), graphic_kind=kind, chars=len(svg))
+        return f"Saved SVG to {file}"
+
+    def generate_motion_video(self, prompt, seconds=5, fps=20, width=640, height=360, style="kinetic",
+                              data=None, music=True):
+        """Generate a zero-diffusion animated motion-graphics, data-chart, or audio-waveform video."""
+        import director
+        from PIL import Image, ImageDraw
+        if BLOCKED_IMAGE.search(str(prompt or "")):
+            return "Refused: that video request is not allowed."
+        secs = max(1, min(int(seconds), 30))
+        rate = max(6, min(int(fps), 30))
+        w = max(256, min(int(width) // 8 * 8, 1280))
+        h = max(192, min(int(height) // 8 * 8, 720))
+        info = director.analyze_prompt(str(prompt or "Vidya Motion"))
+        title = info["corrected"][:72]
+        n_frames = secs * rate
+        sr = 24000
+        audio_samples = director.synthesize_music(title, seconds=secs, sample_rate=sr) if music else None
+        audio_file = None
+        if audio_samples is not None:
+            audio_file = _write_mono_wav(self.out / f"motion-audio-{uuid.uuid4().hex[:10]}.wav", audio_samples, sample_rate=sr)
+
+        chart_items = director._parse_chart_data(data, title) if style == "chart" else []
+        palette = [(56, 189, 248), (52, 211, 153), (167, 139, 250), (245, 158, 11), (244, 114, 182)]
+        frames = []
+        try:
+            for i in range(n_frames):
+                prog = i / float(max(1, n_frames - 1))
+                ease = 0.5 - 0.5 * math.cos(math.pi * min(1.0, prog * 1.4))
+                img = Image.new("RGB", (w, h), (12, 18, 32))
+                draw = ImageDraw.Draw(img)
+                # Subtle animated parallax orbs
+                for orb in range(6):
+                    ox = int(((orb * 137 + i * (2 + orb % 3)) % (w + 80)) - 40)
+                    oy = int((h * (0.2 + 0.13 * orb) + math.sin(prog * 6.28 + orb) * 18) % h)
+                    col = palette[orb % len(palette)]
+                    r = 10 + (orb % 3) * 6
+                    draw.ellipse([ox - r, oy - r, ox + r, oy + r], fill=(col[0] // 3, col[1] // 3, col[2] // 3))
+
+                if style == "chart" and chart_items:
+                    draw.text((28, 22), title, fill=(248, 250, 252))
+                    max_v = max(max(abs(v) for _, v in chart_items), 1.0)
+                    slot = (w - 80) / max(1, len(chart_items))
+                    bw = max(14, int(slot * 0.6))
+                    base_y = h - 52
+                    for bi, (lbl, val) in enumerate(chart_items):
+                        bh = int(((max(0.0, val) / max_v) * (h - 130)) * ease)
+                        bx = int(40 + bi * slot + (slot - bw) * 0.5)
+                        draw.rectangle([bx, base_y - bh, bx + bw, base_y], fill=palette[bi % len(palette)])
+                        draw.text((bx, base_y + 10), str(lbl)[:10], fill=(203, 213, 225))
+                elif style == "waveform" and audio_samples is not None:
+                    draw.text((28, 22), title, fill=(248, 250, 252))
+                    bars = 32
+                    win_start = int(prog * max(0, audio_samples.size - 1024))
+                    chunk = audio_samples[win_start:win_start + 1024]
+                    if chunk.size:
+                        step = max(1, chunk.size // bars)
+                        bw = max(6, (w - 80) // bars - 4)
+                        cy = h // 2 + 12
+                        for bi in range(bars):
+                            amp = float(np.mean(np.abs(chunk[bi * step:(bi + 1) * step])))
+                            bh = max(8, int(min(1.0, amp * 3.5) * (h * 0.36)))
+                            bx = 40 + bi * (bw + 4)
+                            draw.rectangle([bx, cy - bh, bx + bw, cy + bh], fill=palette[bi % len(palette)])
+                else:
+                    # Kinetic title & story card animation
+                    card_x = int(40 + (1.0 - ease) * 60)
+                    draw.rounded_rectangle([card_x, h // 4, w - 40, 3 * h // 4], radius=18,
+                                           fill=(24, 34, 54), outline=(56, 189, 248), width=3)
+                    draw.rectangle([card_x + 24, h // 4 + 26, card_x + 24 + int((w - 130) * prog), h // 4 + 34],
+                                   fill=(52, 211, 153))
+                    draw.text((card_x + 24, h // 2 - 14), title, fill=(248, 250, 252))
+                    draw.text((card_x + 24, h // 2 + 18), f"Frame {i + 1}/{n_frames}  •  Vidya Motion Studio", fill=(148, 163, 184))
+                frames.append(img)
+
+            if shutil.which("ffmpeg"):
+                out_file = self.out / f"motion-{uuid.uuid4().hex[:12]}.mp4"
+                encode_frames_mp4(frames, out_file, fps=rate, audio_file=audio_file)
+            else:
+                out_file = self.out / f"motion-{uuid.uuid4().hex[:12]}.gif"
+                frames[0].save(out_file, save_all=True, append_images=frames[1:], duration=int(1000 / rate), loop=0)
+        finally:
+            if audio_file is not None:
+                audio_file.unlink(missing_ok=True)
+        self.last_report = dict(kind="motion_video", style=style, file=str(out_file), seconds=secs, fps=rate)
+        return f"Saved motion video to {out_file}"
+
     def tools(self):
         return [
             Tool("see_image", "Look at an image file and answer a question about it.",
@@ -1165,26 +1487,53 @@ class Senses:
                         timestamp_sec=("number", "Timestamp in seconds"),
                         question=("string", "Question about this frame")),
                  self.inspect_frame, "read", untrusted=True),
+            Tool("analyze_media", "Deep offline + VLM/Whisper analyzer for any image, audio, or video file (scenes, camera motion, BPM, key, palette, layout, contact sheet).",
+                 schema(["path"], path=("string", "Image, audio, or video file"),
+                        question=("string", "Optional VLM question"),
+                        frames=("integer", "Frames to sample for video (2-24)"),
+                        compare_path=("string", "Optional second image path for visual diff")),
+                 self.analyze_media, "read", untrusted=True),
             Tool("transcribe", "Turn speech in an audio or video file into text.",
                  schema(["path"], path=("string", "Audio or video file")), self.transcribe, "read", untrusted=True),
             Tool("speak", "Turn text into a spoken audio file (and optionally play it aloud).",
                  schema(["text"], text=("string", "Text to speak"), voice=("string", "Voice name"),
                         speed=("number", "Speech rate multiplier 0.5 to 2"), play=("boolean", "Play audio immediately")),
                  self.speak, "write"),
+            Tool("speak_dialogue", "Synthesize a multi-speaker podcast or dialogue script ('Speaker: line') with distinct voices and optional ducked music.",
+                 schema(["script"], script=("string", "Multi-line 'Speaker: text' script"),
+                        ambience=("boolean", "Add ducked ambient soundscape"),
+                        music_style=("string", "Optional background music style: cinematic|lofi|synthwave|ambient"),
+                        speed=("number", "Speech speed 0.5-2.0")),
+                 self.speak_dialogue, "write"),
+            Tool("generate_audio", "Generate procedural music tracks (cinematic, lofi, synthwave, chiptune, upbeat, ambient), game/UI SFX, or ambient soundscapes.",
+                 schema(["prompt"], prompt=("string", "Music style/mood or SFX name"),
+                        kind=("string", "music, sfx, or ambience", {"enum": ["music", "sfx", "ambience"]}),
+                        seconds=("number", "Duration in seconds (1-60)"),
+                        bpm=("number", "Optional tempo BPM (55-190)"),
+                        key=("string", "Optional musical key e.g. C, A, F#"),
+                        effect=("string", "SFX preset when kind=sfx: coin|jump|laser|explosion|powerup|hit|click|success|error|whoosh|notification|thunder")),
+                 self.generate_audio, "write"),
             Tool("draw", "Generate an image from a text description.",
                  schema(["prompt"], prompt=("string", "Image description"),
                         width=("integer", "Width px"), height=("integer", "Height px"),
+                        aspect=("string", "Optional preset: 1:1|16:9|9:16|4:3|3:4|21:9"),
                         negative_prompt=("string", "Features to avoid"), seed=("integer", "Optional random seed"),
                         low_memory=("boolean", "Use lower-memory settings for 8 GB / 12 GB laptop GPUs")),
                  self.draw, "write"),
-            Tool("edit_image", "Edit an existing image (resize, crop, rotate, grayscale, autocontrast, flip_horizontal, sharpen, enhance, color_grade, restyle).",
+            Tool("edit_image", "Edit an existing image (resize, crop, rotate, grayscale, autocontrast, flip_horizontal, sharpen, enhance, color_grade, remove_background, overlay_text, vignette, pixelate, collage, restyle).",
                  schema(["path", "operation"], path=("string", "Image path"),
-                        operation=("string", "resize|crop|rotate|grayscale|autocontrast|flip_horizontal|sharpen|enhance|color_grade|restyle"),
-                        width=("integer", "New width"), height=("integer", "New height"),
+                        operation=("string", "resize|crop|rotate|grayscale|autocontrast|flip_horizontal|sharpen|enhance|color_grade|remove_background|overlay_text|vignette|pixelate|collage|restyle"),
+                        width=("integer", "New width or pixel block size"), height=("integer", "New height"),
                         rotate=("number", "Degrees to rotate"),
                         preset=("string", "Color grade preset: cinematic|warm|cool|noir"),
-                        prompt=("string", "Prompt when operation is restyle")),
+                        prompt=("string", "Prompt or caption text for restyle/overlay_text")),
                  self.edit_image, "write"),
+            Tool("generate_svg", "Generate crisp vector SVG charts (bar, line, pie, donut), flowcharts, logos, game sprites, or illustrations.",
+                 schema(["prompt"], prompt=("string", "Graphic description or 'A -> B -> C' flow"),
+                        kind=("string", "auto|bar|line|pie|donut|flowchart|sprite|logo|illustration"),
+                        title=("string", "Optional graphic title"),
+                        width=("integer", "Width px"), height=("integer", "Height px")),
+                 self.generate_svg, "write"),
             Tool("understand_prompt", "Identify and fix spelling, wording and grammar mistakes in a prompt, and extract structured image/video intent.",
                  schema(["prompt"], prompt=("string", "User prompt"),
                         mode=("string", "general, image, or video", {"enum": ["general", "image", "video"]})),
@@ -1202,6 +1551,13 @@ class Senses:
                         seed=("integer", "Optional random seed"),
                         low_memory=("boolean", "Use lower-memory settings for 8 GB / 12 GB laptop GPUs")),
                  self.generate_video, "write"),
+            Tool("generate_motion_video", "Generate an animated motion-graphics, data-chart, or audio-waveform video with procedural music (no GPU diffusion weights required).",
+                 schema(["prompt"], prompt=("string", "Video title or description"),
+                        seconds=("integer", "Duration in seconds (1-30)"),
+                        fps=("integer", "Frames per second (6-30)"),
+                        style=("string", "kinetic, chart, or waveform", {"enum": ["kinetic", "chart", "waveform"]}),
+                        music=("boolean", "Include procedural background music")),
+                 self.generate_motion_video, "write"),
         ]
 
 

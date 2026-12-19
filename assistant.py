@@ -123,6 +123,9 @@ def build(args, cleanups=None, brain=None):
         tools += Senses(args.media_folder or [Path.cwd()], LocalMedia(args.speech_model, args.vision_model),
                         artist=artist, video_gen=vgen, speech_voice=getattr(args, "voice", None),
                         brain=brain).tools()
+    if getattr(args, "create", False):
+        from creator import CreatorStudio
+        tools += CreatorStudio(getattr(args, "create_dir", None), brain=brain).tools()
     if getattr(args, "math", False):
         from boost import compute_tool
         tools.append(compute_tool())
@@ -151,7 +154,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bundle", help="Export folder, or http://host:port of a running chat.py")
     p.add_argument("task")
-    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "github", "sandbox", "computer", "senses", "math", "plan", "headless", "allow_private"):
+    for flag in ("web", "browser", "browser_docker", "gmail", "aws", "github", "sandbox", "computer", "senses", "create", "math", "plan", "headless", "allow_private"):
         p.add_argument("--" + flag.replace("_", "-"), action="store_true")
     p.add_argument("--remote-browser", help="Remote Chromium CDP or Playwright WebSocket URL")
     p.add_argument("--remote-browser-mode", choices=["auto", "cdp", "ws"], default="auto")
@@ -174,6 +177,7 @@ def main():
     p.add_argument("--voice", help="Voice name for TTS output")
     p.add_argument("--github-owner", help="Default GitHub owner/org for --github")
     p.add_argument("--docs", action="append", help="Folder(s) for universal document reader")
+    p.add_argument("--create-dir", type=Path, default=Path("~/.vidya/creations"), help="Output folder for --create websites, games, and SVGs")
     p.add_argument("--store", type=Path, default=Path("~/.vidya/knowledge"))
     p.add_argument("--auto", default="", help="Pre-approve: write, exec, control, network")
     p.add_argument("--max-tools", type=int, default=32, help="Maximum active tools (up to 64)")
