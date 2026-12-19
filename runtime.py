@@ -22,7 +22,7 @@ class Runtime:
         self.world = dist.get_world_size() if dist.is_initialized() else 1
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         # Free cloud GPUs (T4, P100) lack bfloat16: use FP16 autocast with loss scaling.
-        self.half = device.type == "cuda" and not torch.cuda.is_bf16_supported()
+        self.half = device.type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False)
         self.scaler = torch.amp.GradScaler("cuda") if self.half else None
 
     def backward(self, loss):
@@ -75,7 +75,7 @@ class Runtime:
         with torch.device("meta"):
             net = Vidya(data.cfg)
         policy = MixedPrecisionPolicy(
-            param_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32,
+            param_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float32,
             reduce_dtype=torch.float32)
         for block in net.blocks:
             fully_shard(block, mp_policy=policy, reshard_after_forward=True)

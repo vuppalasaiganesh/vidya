@@ -128,6 +128,30 @@ There are two routes, depending on budget:
   * The pipeline needs a QLoRA path added, because finetune.py is
     full-parameter today.
 
+## Open weights on Kaggle (Qwen3 base, free T4 GPU)
+
+The quickest strong model: fine-tune an open base instead of pretraining. Each Kaggle
+session runs up to 12 hours; training pauses about 45 minutes before the limit, saves,
+and the next session continues from that step.
+
+One time, on kaggle.com: create an account and verify your phone number (needed for GPUs
+and internet). On this computer: `pip install kaggle`, then `kaggle auth login`.
+
+```sh
+python recipes/kaggle_push.py                     # upload the code (private) and start session 1
+python recipes/kaggle_push.py --status            # running, complete or error
+python recipes/kaggle_push.py --continue --skip-code   # next session, from the last output
+python recipes/kaggle_push.py --download out      # log, adapters and the exported bundle
+```
+
+| Profile | Steps | Sessions on a T4 | Notes |
+|---|---|---|---|
+| `qwen3-1.7b` (default) | 3000 | 1, about 6–9 hours | Proves the whole pipeline; runs in plain fp16 |
+| `qwen3-8b` | 3000 | 3–4 (about 26+ GPU hours) | `--profile qwen3-8b`; QLoRA (4-bit base) |
+
+Add `--prefer 500` for preference tuning on checked maths answers (slow on a T4).
+Settings and progress are in the session log; `work/pipeline.json` lists finished stages.
+
 ## Honest limits at these sizes
 
 * Under 1B parameters, MMLU stays near chance, GSM8K near zero and HumanEval in

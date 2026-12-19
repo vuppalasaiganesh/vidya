@@ -91,7 +91,7 @@ class LocalMedia:
             from gpu_backend import select_device
             dev = select_device(self.device_pref) if self.device_pref != "cpu" else torch.device("cpu")
             dtype = torch.float32 if dev.type == "cpu" else torch.float16
-            if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+            if dev.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
                 dtype = torch.bfloat16
             attn = "sdpa" if dev.type in ("cuda", "mps") else "eager"
             opts = dict(local_files_only=True, trust_remote_code=False)
