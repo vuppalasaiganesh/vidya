@@ -1,5 +1,6 @@
 """Checks for open weights, pipeline, research, browser, MCP, Gmail, AWS, senses and self-improvement."""
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -83,6 +84,67 @@ class OpenWeightChecks(unittest.TestCase):
         rendered = hf_tok.apply_chat_template(convo, add_generation_prompt=True, tokenize=False)
         expected = "".join(f"{r}\n{t}<eos>" for r, t in turns(convo, final="prompt")) + "assistant\n"
         self.assertEqual(rendered, expected)
+        # Preference tuning moves probability from the rejected reply to the chosen one.
+        import preference as pf
+        pair = dict(prompt="hello there", chosen="hi, how can I help?", rejected="there there hello")
+        (tmp / "pairs.jsonl").write_text("\n".join(json.dumps(pair) for _ in range(4)))
+        ids_c, ids_r = pf.encode_pair(pair, ow.vidya_tokenizer(tmp / "w", ow.hf_config(tmp / "w", "tiny"))[0], 64)
+        self.assertTrue((ids_c[1] != -100).any() and (ids_c[1][:3] == -100).all())  # loss only on the reply
+
+        def margin(adapter_folder):
+            net, tok, _ = ow.load_model(tmp / "w", "tiny", "cpu", torch.float32)
+            ow.load_adapter(adapter_folder, ow.inject(net, 4, 8))
+            c, r = pf.encode_pair(pair, tok, 64)
+            with torch.no_grad():
+                net.eval()
+                return float(pf.reply_logprob(net, c, "cpu")[0] - pf.reply_logprob(net, r, "cpu")[0])
+        for method in ("dpo", "orpo"):
+            run = tmp / f"pref-{method}"
+            ow.prefer(types.SimpleNamespace(weights=tmp / "w", profile="tiny", adapter=adapter, pairs=tmp / "pairs.jsonl",
+                      run=run, method=method, beta=0.5, four_bit=False, lr=5e-3, steps=8, warmup=1, accumulate=2,
+                      context=64, eval_every=8, eval_rows=4, seed=1, stop_after_minutes=0))
+            self.assertGreater(margin(run / "step-000008"), margin(adapter))
+        # The preference adapter exports like any other.
+        ow.export_hf(types.SimpleNamespace(weights=tmp / "w", profile="tiny", adapter=tmp / "pref-dpo/step-000008",
+                                           out=tmp / "hf-pref", shard_gb=1, allow_untuned=False))
+        self.assertTrue((tmp / "hf-pref/config.json").exists())
+        losses = pf.dpo_loss(torch.tensor([-1.0]), torch.tensor([-3.0]), torch.tensor([-2.0]), torch.tensor([-2.0]))
+        self.assertLess(losses.item(), math.log(2))  # chosen gained relative to the reference
+        self.assertLess(pf.orpo_loss(torch.tensor([-0.1]), torch.tensor([-3.0])).item(),
+                        pf.orpo_loss(torch.tensor([-3.0]), torch.tensor([-0.1])).item())
+
+
+class PreferenceDataChecks(unittest.TestCase):
+    def test_pairs_need_a_verified_right_and_a_wrong_answer(self):
+        import generate_preference_data as gp
+        from preference_data import filter_pairs
+        rows = [dict(question="What is 6 * 7?", answer="6 * 7 = 42\n#### 42"),
+                dict(question="What is 2 + 2?", answer="#### 4"),
+                dict(question="What is 10 / 4?", answer="#### 2.5")]
+        replies = {"6 * 7": ["6 times 7 is 42.\nAnswer: 42", "6 * 7 = 48\nAnswer: 48", "Answer: 1,042"],
+                   "2 + 2": ["Answer: 4", "2 and 2 make 4. Answer: 4"],
+                   "10 / 4": ["Answer: 3", "Answer: 2"]}
+        calls = {k: 0 for k in replies}
+
+        def sample(messages, seed):
+            key = next(k for k in replies if k in messages[-1]["content"])
+            calls[key] += 1
+            return replies[key][(calls[key] - 1) % len(replies[key])]
+        pairs, stats = gp.verified_pairs(rows, sample, samples=3)
+        self.assertEqual(stats, dict(questions=3, all_right=1, all_wrong=1, pairs=1))
+        self.assertEqual(pairs[0]["chosen"], "6 times 7 is 42.\nAnswer: 42")
+        self.assertNotIn("42", gp.stated_answer(pairs[0]["rejected"]))
+        self.assertEqual(gp.expected_number("#### 1,200"), "1200")
+        self.assertEqual(filter_pairs(pairs + pairs + [dict(prompt="p", chosen="same", rejected=" same ")]), pairs)
+
+
+class EarlyExitChecks(unittest.TestCase):
+    def test_early_exit_uses_end_of_reply_probability(self):
+        from types import SimpleNamespace
+        from inference import Engine
+        logits = torch.tensor([9.0, 0.0, 0.0, 0.0])  # a confident ordinary word, not the end token
+        self.assertLess(Engine.token_confidence(SimpleNamespace(eos=3), logits), 0.01)
+        self.assertGreater(Engine.token_confidence(SimpleNamespace(eos=0), logits), 0.99)
 
 
 class PipelineChecks(unittest.TestCase):

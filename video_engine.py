@@ -64,10 +64,3 @@ def generate_video(
         ]
         subprocess.run(cmd, capture_output=True)
         return out
-
-
-def analyze_video(path: Path, question: str = "describe the video in detail") -> str:
-    """Strong video analysis entry point (frames + optional speech)."""
-    cleaned = robust_prompt(question)
-    # In full setup this samples frames and calls a vision model + multimodal.py
-    return f"Video analysis of {path.name} for '{cleaned}': connect to multimodal pipeline or external vision model."

@@ -249,10 +249,29 @@ def open_track(args):
     p.stage("export", [PY, "open_weights.py", "export", "--weights", weights, "--profile", args.profile,
                        "--adapter", adapter, "--out", w / f"exports/vidya-{args.profile}-int4", "--precision", "int4"],
             [w / f"exports/vidya-{args.profile}-int4/bundle.json"])
-    p.stage("safety_eval", [PY, "evolve.py", "safety-eval", "--bundle", w / f"exports/vidya-{args.profile}-int4",
+    bundle = w / f"exports/vidya-{args.profile}-int4"
+    if args.prefer:
+        # Preference tuning on Vidya's own maths answers, kept only when checked right or wrong.
+        pairs = w / "prefer/pairs.jsonl"  # GSM8K train questions, fetched with the benchmarks above
+        p.stage("math_pairs", [PY, "generate_preference_data.py", "--bundle", bundle, "--gsm8k", args.prefer,
+                               "--samples", 4, "--out", pairs], [pairs])
+        p.stage("prefer", [PY, "open_weights.py", "prefer", "--weights", weights, "--profile", args.profile,
+                           "--adapter", adapter, "--pairs", pairs, "--run", w / "prefer/run",
+                           "--context", min(s["context"], 2048)] + (["--four-bit"] if s["four_bit"] else []))
+        preferred = newest(w / "prefer/run", "step-*") if not args.dry_run else "PREFER_LAST"
+        tuned = w / f"exports/vidya-{args.profile}-int4-pref"
+        p.stage("export_prefer", [PY, "open_weights.py", "export", "--weights", weights, "--profile", args.profile,
+                                  "--adapter", preferred, "--out", tuned, "--precision", "int4"], [tuned / "bundle.json"])
+        for name, folder in (("compare_sft", bundle), ("compare_pref", tuned)):
+            p.stage(name, [PY, "benchmarks.py", "run", "--bundle", folder, "--tasks", "gsm8k,arc_challenge",
+                           "--limit", 300, "--out", w / "compare.jsonl"])
+        bundle = tuned
+    p.stage("safety_eval", [PY, "evolve.py", "safety-eval", "--bundle", bundle,
                             "--out", w / "safety_eval.json"], [w / "safety_eval.json"])
-    print(f"Finished. Bundle: {w / f'exports/vidya-{args.profile}-int4'}. "
-          f"Run: python chat.py {w / f'exports/vidya-{args.profile}-int4'}")
+    if args.prefer:
+        print(f"Compare the tuned and preference-tuned scores in {w / 'compare.jsonl'}; "
+              "keep the preference bundle only if it scores at least as well.")
+    print(f"Finished. Bundle: {bundle}. Run: python chat.py {bundle}")
 
 
 def main():
@@ -274,6 +293,8 @@ def main():
     sub.choices["open"].add_argument("--profile", choices=sorted(OPEN_REPOS), default="qwen3-8b")
     sub.choices["open"].add_argument("--weights", type=Path, help="Already downloaded model folder")
     sub.choices["open"].add_argument("--adapt-steps", type=int, default=3000)
+    sub.choices["open"].add_argument("--prefer", type=int, default=0, metavar="N",
+                                     help="Preference-tune on N GSM8K train questions with verified answers (e.g. 2000)")
     args = p.parse_args()
     args.work = args.work.expanduser()
     if args.command == "status":

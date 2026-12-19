@@ -26,11 +26,20 @@ def from_corrections(corrections: List[Dict]) -> List[Dict]:
     return pairs
 
 
-def filter_pairs(pairs: List[Dict], min_diff: int = 20) -> List[Dict]:
+def filter_pairs(pairs: List[Dict], min_diff: int = 0) -> List[Dict]:
     """Keep pairs where chosen and rejected differ meaningfully."""
-    out = []
+    out, seen = [], set()
     for p in pairs:
-        if abs(len(p["chosen"]) - len(p["rejected"])) >= min_diff or p["chosen"] != p["rejected"]:
+        chosen, rejected = " ".join(p["chosen"].split()), " ".join(p["rejected"].split())
+        if not chosen or not rejected or chosen == rejected:
+            continue  # nothing to learn from
+        # Optional: drop near-identical texts. Off by default, since one wrong digit is a real difference.
+        if min_diff and abs(len(chosen) - len(rejected)) < min_diff and sum(
+                a != b for a, b in zip(chosen, rejected)) < min_diff:
+            continue
+        key = (p["prompt"], chosen, rejected)
+        if key not in seen:
+            seen.add(key)
             out.append(p)
     return out
 
