@@ -78,7 +78,9 @@ def push(user, args, folder):
                 machine_shape="NvidiaTeslaT4", dataset_sources=[f"{user}/{DATASET}"],
                 kernel_sources=[f"{user}/{KERNEL}"] if args.continue_ else [], competition_sources=[])
     (folder / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
-    kaggle("kernels", "push", "-p", folder, "--accelerator", "NvidiaTeslaT4")
+    result = kaggle("kernels", "push", "-p", folder, "--accelerator", "NvidiaTeslaT4")
+    if "error" in (result.stdout + result.stderr).lower():  # the CLI reports some refusals with exit code 0
+        raise SystemExit("Kaggle did not start the session (see the message above).")
     print(f"\nStarted. Watch it at https://www.kaggle.com/code/{user}/{KERNEL} "
           "or run: python recipes/kaggle_push.py --status")
 
