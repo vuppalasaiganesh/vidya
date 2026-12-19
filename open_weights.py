@@ -33,16 +33,43 @@ from torch.nn import functional as F
 
 from corpus import digest
 from model import OPEN, Vidya
+import hybrid
 
 TARGETS = ("qkv", "out", "up", "down")
 TEMPLATE = "vidya-dialogue-v1"
 IM_END = "<|im_end|>"
 
 
+def profiles():
+    """Every importable profile: Qwen3 dense (model.OPEN) and Qwen3.5 hybrid."""
+    return {**OPEN, **hybrid.PROFILES}
+
+
+def is_hybrid(cfg):
+    return isinstance(cfg, hybrid.Hybrid)
+
+
+def architecture(cfg):
+    return hybrid.HybridVidya if is_hybrid(cfg) else Vidya
+
+
 def hf_config(folder, profile):
     """Check that a downloaded model matches the chosen profile exactly."""
-    cfg = OPEN[profile]
+    cfg = profiles()[profile]
     info = json.loads((folder / "config.json").read_text())
+    if is_hybrid(cfg):
+        wrong = hybrid.check_config(info, cfg)
+        if wrong:
+            raise ValueError(f"{folder} is not {profile}: " + ", ".join(f"{k} is {a}, expected {b}"
+                                                                     for k, (a, b) in wrong.items()))
+        from dataclasses import replace
+        from tokenizers import Tokenizer
+        text = hybrid.text_config(info)
+        tok = Tokenizer.from_file(str(folder / "tokenizer.json"))
+        size = tok.get_vocab_size() + (tok.token_to_id("<eos>") is None)
+        return replace(cfg, vocab=size, tied=bool(text["tie_word_embeddings"]),
+                       rope_theta=float((text.get("rope_parameters") or {}).get("rope_theta", cfg.rope_theta)),
+                       norm_eps=float(text.get("rms_norm_eps", cfg.norm_eps)))
     head = info.get("head_dim", info["hidden_size"] // info["num_attention_heads"])
     rope = info.get("rope_parameters") or {}  # newer transformers nest RoPE settings here
     info.setdefault("rope_theta", rope.get("rope_theta"))
@@ -87,6 +114,8 @@ class Weights:
             with safe_open(folder / "model.safetensors", "pt") as f:
                 self.where = {k: "model.safetensors" for k in f.keys()}
         self.handles = {}
+        # Whole Qwen3.5 checkpoints keep the text model under model.language_model.
+        self.prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in self.where else "model."
 
     def raw(self, name):
         from safetensors import safe_open
@@ -102,9 +131,11 @@ class Weights:
 
     def get(self, name):
         if name == "tokens.weight":
-            return self.vocab_rows("model.embed_tokens.weight")
+            return self.vocab_rows(self.prefix + "embed_tokens.weight")
         if name == "head.weight":
             return self.vocab_rows("lm_head.weight")
+        if is_hybrid(self.cfg):
+            return hybrid.from_hf(name, self.raw, self.cfg, self.prefix)
         if name == "norm.weight":
             return self.raw("model.norm.weight")
         _, i, rest = name.split(".", 2)
@@ -124,7 +155,7 @@ def load_model(folder, profile, device, dtype):
     tok, eos, im_end = vidya_tokenizer(folder, cfg)
     source = Weights(folder, cfg, im_end)
     with torch.device("meta"):
-        net = Vidya(cfg)
+        net = architecture(cfg)(cfg)
     net.to_empty(device="cpu")  # RoPE tables are built in float64, which some GPUs lack
     with torch.no_grad():
         for name, param in net.named_parameters():
@@ -287,9 +318,10 @@ def training_model(weights, profile, use_four_bit):
         net.tokens.cuda(), net.norm.cuda()
         if not net.c.tied:
             net.head.cuda()
-        for block in net.blocks:
-            for part in ("norm1", "norm2", "q_norm", "k_norm"):
-                getattr(block, part).cuda()
+        for block in net.blocks:  # norms and, for hybrid blocks, the small DeltaNet parts
+            for name, part in block.named_children():
+                if name not in TARGETS:
+                    part.cuda()
         four_bit(net)
         net.reset_rope()
     return net, tok, device, dtype
@@ -547,7 +579,8 @@ def export_hf(args):
     stage = out.with_name(out.name + ".partial")
     stage.mkdir(parents=True)
     with torch.device("meta"):
-        names = list(Vidya(cfg).state_dict())
+        names = list(architecture(cfg)(cfg).state_dict())
+    split = (lambda n, w, c: hybrid.to_hf(n, w, c)) if is_hybrid(cfg) else hf_parts
     shard, size, index, number = {}, 0, {}, 1
     limit = int(args.shard_gb * 2**30)
 
@@ -562,7 +595,7 @@ def export_hf(args):
         weight = source.get(name).float()
         if name in deltas:
             weight = _apply_delta(weight, deltas[name])
-        for key, part in hf_parts(name, weight, cfg).items():
+        for key, part in split(name, weight, cfg).items():
             part = part.to(torch.bfloat16).contiguous()
             if size + part.numel() * 2 > limit:
                 flush()
@@ -573,6 +606,9 @@ def export_hf(args):
     (stage / "model.safetensors.index.json").write_text(json.dumps(
         dict(metadata=dict(total_size=total), weight_map=index), indent=2))
     config = json.loads((args.weights / "config.json").read_text())
+    if is_hybrid(cfg):  # text-only model; vision and multi-token-prediction weights are left out
+        config = hybrid.text_config(config)
+        config.update(architectures=["Qwen3_5ForCausalLM"], model_type="qwen3_5_text")
     config.update(vocab_size=cfg.vocab, eos_token_id=eos, torch_dtype="bfloat16")
     (stage / "config.json").write_text(json.dumps(config, indent=2))
     (stage / "generation_config.json").write_text(json.dumps(dict(eos_token_id=eos, do_sample=True,
@@ -589,7 +625,8 @@ def export_hf(args):
             shutil.copy(args.weights / extra, stage / f"BASE_{extra}")
     (stage / "README.md").write_text(
         f"# Vidya ({args.profile})\n\nMerged from {args.weights.name}"
-        f"{' with adapter step ' + str(meta['step']) if meta else ''}. A derivative of Qwen3 (Apache-2.0); "
+        f"{' with adapter step ' + str(meta['step']) if meta else ''}. A derivative of "
+        f"{'Qwen3.5' if is_hybrid(cfg) else 'Qwen3'} (Apache-2.0); "
         "see BASE_LICENSE.\n\nRun in Ollama:\n\n```sh\npython llama.cpp/convert_hf_to_gguf.py . --outfile vidya-f16.gguf\n"
         "llama.cpp/build/bin/llama-quantize vidya-f16.gguf vidya.gguf Q4_K_M\nollama create vidya -f Modelfile\n"
         "ollama run vidya\n```\n\nPlain chat works everywhere; tool calling uses Vidya's chat.py server.\n")
@@ -602,6 +639,10 @@ def export(args):
     from export import FORMAT, pack
     from safetensors.torch import save_file
     cfg = hf_config(args.weights, args.profile)
+    if is_hybrid(cfg):
+        raise SystemExit(f"{args.profile} has Gated DeltaNet layers, which Vidya's packed engine does not run yet. "
+                         "Use `open_weights.py export-hf` and a runtime with Qwen3.5 support (transformers, vLLM, "
+                         "or llama.cpp/Ollama builds that support it).")
     tok, _, im_end = vidya_tokenizer(args.weights, cfg)
     source = Weights(args.weights, cfg, im_end)
     deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned)
@@ -642,7 +683,7 @@ def main():
     for name in ("check", "adapt", "prefer", "export", "export-hf"):
         s = sub.add_parser(name)
         s.add_argument("--weights", type=Path, required=True, help="Downloaded Hugging Face model folder")
-        s.add_argument("--profile", choices=sorted(OPEN), required=True)
+        s.add_argument("--profile", choices=sorted(profiles()), required=True)
     a = sub.choices["adapt"]
     a.add_argument("--train", type=Path, required=True)
     a.add_argument("--valid", type=Path, required=True)

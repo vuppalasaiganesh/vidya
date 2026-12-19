@@ -98,7 +98,8 @@ profile requires a distributed CUDA launch. No cluster or data is bundled.
 | knowledge.py | Persistent notes, PDF text, local vectors and SQLite FTS5 ranking |
 | local_tools.py | Calculator, clock and local search with optional model selection |
 | pipeline.py | One command for the whole training plan (from scratch or from open weights) |
-| open_weights.py | Import Qwen3 weights, LoRA/QLoRA adapters, export Vidya bundles |
+| open_weights.py | Import Qwen3 and Qwen3.5 weights, LoRA/QLoRA adapters, export Vidya bundles or Hugging Face weights |
+| hybrid.py | Qwen3.5 hybrid layers (Gated DeltaNet + gated attention) for open_weights.py |
 | assistant.py | One agent with the capabilities you switch on, behind the guard |
 | safety.py | Approvals, hard limits, injection flags, budgets, kill switch, audit chain |
 | research.py | Web, Wikipedia and arXiv research with citations; reviewed knowledge notes |
