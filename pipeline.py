@@ -28,7 +28,10 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 PY = sys.executable
-OPEN_REPOS = {"qwen3-1.7b": "Qwen/Qwen3-1.7B", "qwen3-8b": "Qwen/Qwen3-8B", "qwen3-14b": "Qwen/Qwen3-14B"}
+OPEN_REPOS = {"qwen3-1.7b": "Qwen/Qwen3-1.7B", "qwen3-8b": "Qwen/Qwen3-8B", "qwen3-14b": "Qwen/Qwen3-14B",
+              "qwen3.5-9b": "Qwen/Qwen3.5-9B"}
+# Hybrid (Gated DeltaNet) profiles train and export to Hugging Face format; Vidya's packed engine does not run them.
+HYBRID = {"qwen3.5-9b"}
 
 
 def hardware(assume=None):
@@ -56,7 +59,7 @@ def grow_settings(profile, hw):
 
 
 def open_settings(profile, hw):
-    size = {"qwen3-1.7b": 1.7, "qwen3-8b": 8.2, "qwen3-14b": 14.8}[profile]
+    size = {"qwen3-1.7b": 1.7, "qwen3-8b": 8.2, "qwen3-14b": 14.8, "qwen3.5-9b": 9.0}[profile]
     full_memory = size * 2 + 10  # bfloat16 base plus activations, logits and adapters
     four_bit = hw["device"] == "cuda" and hw["memory"] < full_memory
     if not four_bit and hw["memory"] < full_memory:
@@ -227,6 +230,9 @@ def open_track(args):
     w = args.work
     hw = hardware(args.assume_gpu)
     s = open_settings(args.profile, hw)
+    if args.profile in HYBRID and args.prefer:
+        raise SystemExit(f"--prefer samples answers with Vidya's packed engine, which does not run {args.profile} yet. "
+                         "Run without --prefer, or use a qwen3 profile.")
     print(f"Hardware: {hw['name']}, {hw['memory']:.0f} GB. Settings: {s}")
     p = Pipeline(w, args.dry_run)
     weights = args.weights or w / "weights" / args.profile
@@ -246,6 +252,13 @@ def open_track(args):
              "--context", s["context"]] + (["--four-bit"] if s["four_bit"] else [])
     p.stage("adapt", adapt)
     adapter = newest(w / "adapt", "step-*") if not args.dry_run else "ADAPT_LAST"
+    if args.profile in HYBRID:
+        merged = w / f"exports/vidya-{args.profile}-hf"
+        p.stage("export_hf", [PY, "open_weights.py", "export-hf", "--weights", weights, "--profile", args.profile,
+                              "--adapter", adapter, "--out", merged], [merged / "config.json"])
+        print(f"Finished. Merged model: {merged}. Run it with transformers or vLLM (Qwen3.5 support needed); "
+              f"see {merged / 'README.md'}.")
+        return
     p.stage("export", [PY, "open_weights.py", "export", "--weights", weights, "--profile", args.profile,
                        "--adapter", adapter, "--out", w / f"exports/vidya-{args.profile}-int4", "--precision", "int4"],
             [w / f"exports/vidya-{args.profile}-int4/bundle.json"])
