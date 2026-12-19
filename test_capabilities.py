@@ -147,6 +147,34 @@ class EarlyExitChecks(unittest.TestCase):
         self.assertGreater(Engine.token_confidence(SimpleNamespace(eos=0), logits), 0.99)
 
 
+class PromptIntentChecks(unittest.TestCase):
+    def test_real_words_are_kept_and_typos_only_guide_goals(self):
+        from prompt_intent import correct_prompt, extract_intention, robust_prompt
+        for text in ("a red fox in snow", "Switch the mode to dark, then start the party.", "rendering a trail map"):
+            self.assertEqual(correct_prompt(text), text)
+            self.assertEqual(robust_prompt(text), text)
+        self.assertEqual(correct_prompt("mak a 12s vdeo"), "make a 12s video")
+        self.assertEqual(robust_prompt("mak a 12s  vdeo\u200b"), "mak a 12s vdeo")  # sent as written
+        self.assertEqual(extract_intention("mak a 12s vdeo")["goals"], ["video_generation"])
+        self.assertEqual(extract_intention("start the party")["goals"], ["general_chat"])  # no "art" substring match
+        self.assertEqual(extract_intention("serch my memroy")["goals"], ["retrieval"])
+
+    def test_search_uses_exact_words_then_corrected_words(self):
+        from rag_enhanced import EnhancedLibrary
+        queries = []
+
+        class Lib(EnhancedLibrary):
+            def __init__(self):
+                pass
+
+            def search(self, query, kind, limit=5):
+                queries.append(query)
+                return [dict(title="t", text=query)]
+        found = Lib().search_intent("serch vdeo notes", limit=2)
+        self.assertEqual(queries, ["serch vdeo notes", "search video notes"])
+        self.assertEqual(len(found), 2)
+
+
 class PipelineChecks(unittest.TestCase):
     def test_mix_keeps_prompts_in_one_split_and_settings(self):
         import pipeline

@@ -14,8 +14,14 @@ class EnhancedLibrary(Library):
     def search_intent(self, raw_query: str, kind: str = "document", limit: int = 5) -> List[Dict]:
         """Clean the query, extract intention, then search."""
         info = extract_intention(raw_query)
-        query = info["suggested_prompt"]
-        results = self.search(query, kind, limit=limit)
+        results = self.search(info["suggested_prompt"], kind, limit=limit)
+        if len(results) < limit and info["corrected"] != info["suggested_prompt"]:
+            # Exact words first; the typo-corrected query only fills remaining places.
+            seen = {(r.get("title"), r.get("text")) for r in results}
+            for r in self.search(info["corrected"], kind, limit=limit):
+                if (r.get("title"), r.get("text")) not in seen and len(results) < limit:
+                    seen.add((r.get("title"), r.get("text")))
+                    results.append(r)
         # Attach intention metadata
         for r in results:
             r["query_intention"] = info["goals"]
