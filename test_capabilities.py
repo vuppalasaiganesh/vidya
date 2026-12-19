@@ -391,5 +391,38 @@ class SandboxChecks(unittest.TestCase):
             tools["read_file"].run(path="../outside.txt")
 
 
+class KaggleSessionChecks(unittest.TestCase):
+    """The Kaggle runner finds the code, continues an earlier session and pauses cleanly."""
+    def test_code_restore_and_report(self):
+        import importlib.util, io, contextlib, subprocess
+        ROOT = Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location("kaggle_open", ROOT / "recipes/kaggle_open.py")
+        k = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(k)
+        tmp = Path(tempfile.mkdtemp())
+        k.INPUT, k.WORK, k.CODE = tmp / "input", tmp / "working/work", tmp / "code"
+        (tmp / "input/vidya-code").mkdir(parents=True)
+        subprocess.run(["git", "archive", "--format=tar.gz", "-o", tmp / "input/vidya-code/vidya-code.tar.gz",
+                        "HEAD", "pipeline.py"], cwd=ROOT, check=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            k.fetch_code()
+        self.assertTrue((k.CODE / "pipeline.py").exists())
+
+        earlier = tmp / "input/vidya-train/work"
+        for step in (100, 200, 300):
+            (earlier / f"adapt/step-{step:06d}").mkdir(parents=True)
+            (earlier / f"adapt/step-{step:06d}/adapter.json").write_text(json.dumps(dict(step=step, valid=1.5)))
+        (earlier / "pipeline.json").write_text(json.dumps({"benchmarks": {"done": True}, "mix": {"done": True}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            k.restore()
+            k.report()
+        state = json.loads((k.WORK / "pipeline.json").read_text())
+        self.assertEqual(list(state), ["mix"])  # the benchmark cache is fetched again each session
+        self.assertIn("step 300", out.getvalue())
+        self.assertIn("Paused", out.getvalue())
+        self.assertEqual(sorted(p.name for p in (k.WORK / "adapt").iterdir()), ["step-000200", "step-000300"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -310,7 +310,7 @@ def training_model(weights, profile, use_four_bit):
     """Base model on the best device, optionally with an NF4 base (QLoRA)."""
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "mps" if torch.backends.mps.is_available() else "cpu")
-    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float16 if cuda else torch.float32
+    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16 if cuda else torch.float32
     if use_four_bit and not cuda:
         raise SystemExit("--four-bit needs an NVIDIA GPU and bitsandbytes.")
     net, tok, _ = load_model(weights, profile, "cpu" if use_four_bit else device, dtype)

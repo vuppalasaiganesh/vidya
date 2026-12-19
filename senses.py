@@ -1582,7 +1582,7 @@ class Flux:
             from gpu_backend import select_device
             dev = self.device if isinstance(self.device, torch.device) else select_device(str(self.device))
             dtype = torch.float32 if dev.type == "cpu" else torch.float16
-            if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+            if dev.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
                 dtype = torch.bfloat16
             pipe = FluxPipeline.from_pretrained(str(self.folder), local_files_only=True, torch_dtype=dtype)
             for opt in ("enable_vae_tiling", "enable_vae_slicing"):
@@ -1661,7 +1661,7 @@ class LocalVideoGen:
         dev = self.device if isinstance(self.device, torch.device) else select_device(str(self.device))
         self._device = dev
         dtype = torch.float32 if dev.type == "cpu" else torch.float16
-        if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+        if dev.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False):
             dtype = torch.bfloat16
         pipe = DiffusionPipeline.from_pretrained(
             str(self.folder), local_files_only=True, torch_dtype=dtype, use_safetensors=True)

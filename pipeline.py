@@ -41,7 +41,7 @@ def hardware(assume=None):
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         return dict(device="cuda", name=props.name, memory=props.total_memory / 2**30,
-                    bf16=torch.cuda.is_bf16_supported(), gpus=torch.cuda.device_count())
+                    bf16=torch.cuda.is_bf16_supported(including_emulation=False), gpus=torch.cuda.device_count())
     if torch.backends.mps.is_available():
         import os
         memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
@@ -227,6 +227,7 @@ def grow(args):
 
 
 def open_track(args):
+    began = time.time()
     w = args.work
     hw = hardware(args.assume_gpu)
     s = open_settings(args.profile, hw)
@@ -250,7 +251,14 @@ def open_track(args):
              "--train", w / "mixed/train.jsonl", "--valid", w / "mixed/valid.jsonl", "--run", w / "adapt",
              "--steps", args.adapt_steps, "--batch", s["batch"], "--accumulate", s["accumulate"],
              "--context", s["context"]] + (["--four-bit"] if s["four_bit"] else [])
-    p.stage("adapt", adapt)
+    if args.session_minutes:
+        # Free GPU sessions end at a fixed time: stop training early enough to save and export.
+        left = args.session_minutes - (time.time() - began) / 60 - 45
+        if left < 20 and not p.state.get("adapt", {}).get("done"):
+            raise SystemExit("Not enough session time left to train; run again in a new session to continue.")
+        adapt += ["--stop-after-minutes", int(left)]
+    # Done only when the last step is saved, so a paused run continues next session.
+    p.stage("adapt", adapt, [w / "adapt" / f"step-{args.adapt_steps:06d}" / "adapter.json"])
     adapter = newest(w / "adapt", "step-*") if not args.dry_run else "ADAPT_LAST"
     if args.profile in HYBRID:
         merged = w / f"exports/vidya-{args.profile}-hf"
@@ -306,6 +314,8 @@ def main():
     sub.choices["open"].add_argument("--profile", choices=sorted(OPEN_REPOS), default="qwen3-8b")
     sub.choices["open"].add_argument("--weights", type=Path, help="Already downloaded model folder")
     sub.choices["open"].add_argument("--adapt-steps", type=int, default=3000)
+    sub.choices["open"].add_argument("--session-minutes", type=float, default=0, metavar="M",
+                                     help="Session length (e.g. 690 on Kaggle): pause training in time to save")
     sub.choices["open"].add_argument("--prefer", type=int, default=0, metavar="N",
                                      help="Preference-tune on N GSM8K train questions with verified answers (e.g. 2000)")
     args = p.parse_args()
