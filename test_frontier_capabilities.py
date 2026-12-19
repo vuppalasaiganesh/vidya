@@ -449,3 +449,24 @@ class WebsiteAndGameCreatorChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AssistantSwitchChecks(unittest.TestCase):
+    def test_media_rag_and_reasoning_tools_are_guarded(self):
+        import tempfile
+        from types import SimpleNamespace
+        import assistant
+        from agents import Tool
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(media=True, long_context=True, reasoning=True, store=Path(tmp) / "k",
+                                   create_dir=Path(tmp) / "out")
+            tools = {t.name: t for t in assistant.extra_tools(args)}
+            self.assertEqual(set(tools), {"generate_video", "long_context_retrieve", "reason_step_by_step"})
+            self.assertTrue(all(isinstance(t, Tool) for t in tools.values()))
+            self.assertTrue(tools["long_context_retrieve"].untrusted)
+            video = tools["generate_video"]
+            self.assertEqual(video.risk, "write")
+            self.assertIsNone(video.check(dict(prompt="a fox in snow", name="fox", duration=8)))
+            for bad in (dict(prompt="a deepfake of a president"), dict(prompt="a fox", name="../x"),
+                        dict(prompt="a fox", duration=60)):
+                self.assertTrue(video.check(bad))

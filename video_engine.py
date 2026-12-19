@@ -20,6 +20,7 @@ def generate_video(
     height: int = 512,
     seed: Optional[int] = None,
     image: Optional[Path] = None,
+    fallback: bool = True,
 ):
     """Generate a video using an open model via diffusers (if installed).
 
@@ -47,6 +48,8 @@ def generate_video(
         imageio.mimsave(str(out), video, fps=fps)
         return out
     except Exception as e:
+        if not fallback:
+            raise RuntimeError(f"Video model unavailable: {e}") from e
         # Graceful fallback
         meta = out.with_suffix(".txt")
         meta.write_text(
