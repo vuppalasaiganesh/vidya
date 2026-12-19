@@ -140,14 +140,19 @@ def repetition_penalty_logits(logits: torch.Tensor, seen: List[int], penalty: fl
 def rank_chunks(query: str, chunks: List[Dict], embed_fn: Optional[Callable] = None) -> List[Dict]:
     """Hybrid ranking: lexical overlap + optional embedding similarity."""
     q_words = set(query.lower().split())
+    q_vec = None
+    if embed_fn and any("embedding" in c for c in chunks):
+        q_vec = torch.as_tensor(embed_fn(query), dtype=torch.float32).flatten()
     scored = []
     for c in chunks:
         text = (c.get("text") or c.get("body") or "").lower()
         overlap = len(q_words & set(text.split())) / max(1, len(q_words))
         score = overlap
-        if embed_fn and "embedding" in c:
-            # Placeholder cosine; real version uses vectors
-            score = 0.6 * overlap + 0.4 * c.get("sim", 0.5)
+        if q_vec is not None and "embedding" in c:
+            vec = torch.as_tensor(c["embedding"], dtype=torch.float32).flatten()
+            if vec.shape == q_vec.shape:
+                cosine = float(torch.nn.functional.cosine_similarity(q_vec, vec, dim=0))
+                score = 0.6 * overlap + 0.4 * (cosine + 1) / 2
         scored.append((score, c))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [c for _, c in scored]

@@ -275,14 +275,15 @@ def latest(run):
     return found[-1].parent if found else None
 
 
-def adapt(args):
+def training_model(weights, profile, use_four_bit):
+    """Base model on the best device, optionally with an NF4 base (QLoRA)."""
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "mps" if torch.backends.mps.is_available() else "cpu")
     dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float16 if cuda else torch.float32
-    if args.four_bit and not cuda:
+    if use_four_bit and not cuda:
         raise SystemExit("--four-bit needs an NVIDIA GPU and bitsandbytes.")
-    net, tok, _ = load_model(args.weights, args.profile, "cpu" if args.four_bit else device, dtype)
-    if args.four_bit:
+    net, tok, _ = load_model(weights, profile, "cpu" if use_four_bit else device, dtype)
+    if use_four_bit:
         net.tokens.cuda(), net.norm.cuda()
         if not net.c.tied:
             net.head.cuda()
@@ -291,6 +292,11 @@ def adapt(args):
                 getattr(block, part).cuda()
         four_bit(net)
         net.reset_rope()
+    return net, tok, device, dtype
+
+
+def adapt(args):
+    net, tok, device, dtype = training_model(args.weights, args.profile, args.four_bit)
     rslora = bool(getattr(args, "rslora", False))
     dora = bool(getattr(args, "dora", False))
     neftune = float(getattr(args, "neftune", 0.0) or 0.0)
@@ -357,6 +363,112 @@ def adapt(args):
                 sample = valid[: args.eval_rows]
                 out["valid_loss"] = round(sum(loss_of(net, *batch([r], device)).item() for r in sample) / len(sample), 4)
             save_adapter(args.run / f"step-{step:06d}", layers, dict(step=step, plan=plan, valid=out["valid_loss"]), opt)
+        print(json.dumps(out), flush=True)
+        if timeout:
+            print(json.dumps(dict(stopped="time budget", step=step)), flush=True)
+            break
+
+
+def prefer(args):
+    """DPO or ORPO on chosen/rejected pairs, continuing from a fine-tuned adapter."""
+    import preference as pf
+    start_meta = json.loads((args.adapter / "adapter.json").read_text())
+    base = start_meta["plan"]
+    if base["profile"] != args.profile:
+        raise SystemExit("The adapter was trained for a different profile.")
+    net, tok, device, dtype = training_model(args.weights, args.profile, args.four_bit)
+    layers = inject(net, base["rank"], base["alpha"], rslora=base.get("rslora", False), dora=base.get("dora", False))
+    load_adapter(args.adapter, layers)
+    net.recompute = True
+    context = min(args.context, net.c.context)
+    rows = {"train": [], "valid": []}
+    skipped = 0
+    for line in args.pairs.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        try:
+            rows[pf.split_of(item)].append(pf.encode_pair(item, tok, context))
+        except ValueError:
+            skipped += 1
+    if not rows["train"]:
+        raise SystemExit(f"No usable pairs in {args.pairs}")
+    if not rows["valid"]:
+        rows["valid"] = rows["train"][-max(1, len(rows["train"]) // 20):]
+    plan = {k: base[k] for k in ("profile", "rank", "alpha", "base", "template") if k in base}
+    plan.update({k: True for k in ("rslora", "dora") if base.get(k)})
+    plan.update(method=args.method, beta=args.beta, lr=args.lr, steps=args.steps, accumulate=args.accumulate,
+                context=context, seed=args.seed, four_bit=args.four_bit, pairs=digest(args.pairs),
+                start=hashlib.sha256((args.adapter / "adapter.safetensors").read_bytes()).hexdigest())
+    args.run.mkdir(parents=True, exist_ok=True)
+
+    def logprobs(pair):
+        c, cn = pf.reply_logprob(net, pair[0], device)
+        r, rn = pf.reply_logprob(net, pair[1], device)
+        return c, cn, r, rn
+
+    reference = {}
+    if args.method == "dpo":  # the starting adapter, scored once and cached
+        cache = args.run / "reference.json"
+        saved = json.loads(cache.read_text()) if cache.exists() else {}
+        if saved.get("plan") == plan:
+            reference = {k: [tuple(v) for v in vs] for k, vs in saved["values"].items()}
+        else:
+            net.eval()
+            with torch.no_grad(), torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+                for split, pairs in rows.items():
+                    reference[split] = [(float(c), float(r)) for c, _, r, _ in map(logprobs, pairs)]
+            cache.write_text(json.dumps(dict(plan=plan, values=reference)))
+    params = [p for p in net.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.99))
+    start = 0
+    resume = latest(args.run)
+    if resume:
+        meta = load_adapter(resume, layers)
+        if meta["plan"] != plan:
+            raise SystemExit(f"{resume} was trained with different settings; use a new --run folder.")
+        opt.load_state_dict(torch.load(resume / "optimizer.pt", weights_only=True))
+        start = meta["step"]
+        print(f"Resuming from {resume} at step {start}", flush=True)
+    scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
+    print(f"{args.method.upper()} on {len(rows['train'])} pairs ({len(rows['valid'])} held out, "
+          f"{skipped} skipped) from {args.adapter}", flush=True)
+
+    def evaluate():
+        net.eval()
+        margins = []
+        with torch.no_grad(), torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+            for i, pair in enumerate(rows["valid"][: args.eval_rows]):
+                ref = reference["valid"][i] if reference else None
+                margins.append(pf.reward_margin(args.method, args.beta, logprobs(pair), ref))
+        return dict(valid_accuracy=round(sum(m > 0 for m in margins) / len(margins), 4),
+                    valid_margin=round(sum(margins) / len(margins), 4))
+
+    began = time.time()
+    for step in range(start + 1, args.steps + 1):
+        rng = random.Random(f"{args.seed}/{step}")
+        lr = args.lr * min(1, step / max(1, args.warmup)) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / args.steps)))
+        for group in opt.param_groups:
+            group["lr"] = lr
+        net.train()
+        total = 0.0
+        for i in rng.sample(range(len(rows["train"])), min(args.accumulate, len(rows["train"]))):
+            with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+                ref = reference["train"][i] if reference else None
+                loss = pf.pair_loss(args.method, args.beta, logprobs(rows["train"][i]), ref) / args.accumulate
+            (scaler.scale(loss) if scaler else loss).backward()
+            total += loss.item()
+        if scaler:
+            scaler.unscale_(opt)
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        (scaler.step(opt), scaler.update()) if scaler else opt.step()
+        opt.zero_grad(set_to_none=True)
+        out = dict(step=step, loss=round(total, 4), lr=lr, grad_norm=round(norm.item(), 3))
+        timeout = args.stop_after_minutes and time.time() - began > args.stop_after_minutes * 60
+        if step % args.eval_every == 0 or step == args.steps or timeout:
+            out.update(evaluate())
+            save_adapter(args.run / f"step-{step:06d}", layers,
+                         dict(step=step, plan=plan, valid=out["valid_accuracy"]), opt)
         print(json.dumps(out), flush=True)
         if timeout:
             print(json.dumps(dict(stopped="time budget", step=step)), flush=True)
@@ -527,7 +639,7 @@ def export(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
-    for name in ("check", "adapt", "export", "export-hf"):
+    for name in ("check", "adapt", "prefer", "export", "export-hf"):
         s = sub.add_parser(name)
         s.add_argument("--weights", type=Path, required=True, help="Downloaded Hugging Face model folder")
         s.add_argument("--profile", choices=sorted(OPEN), required=True)
@@ -551,6 +663,22 @@ def main():
     a.add_argument("--dora", action="store_true", help="Use DoRA weight-decomposed magnitude adaptation")
     a.add_argument("--neftune", type=float, default=0.0, help="NEFTune embedding noise alpha (e.g. 5.0)")
     a.add_argument("--stop-after-minutes", type=float, default=0)
+    f = sub.choices["prefer"]
+    f.add_argument("--adapter", type=Path, required=True, help="Fine-tuned adapter to start from (step-* folder)")
+    f.add_argument("--pairs", type=Path, required=True, help="JSONL of chosen/rejected pairs")
+    f.add_argument("--run", type=Path, required=True)
+    f.add_argument("--method", choices=["dpo", "orpo"], default="dpo")
+    f.add_argument("--beta", type=float, default=0.1, help="DPO strength, or ORPO odds-ratio weight")
+    f.add_argument("--four-bit", action="store_true")
+    f.add_argument("--lr", type=float, default=5e-6)
+    f.add_argument("--steps", type=int, default=300)
+    f.add_argument("--warmup", type=int, default=20)
+    f.add_argument("--accumulate", type=int, default=16)
+    f.add_argument("--context", type=int, default=2048)
+    f.add_argument("--eval-every", type=int, default=50)
+    f.add_argument("--eval-rows", type=int, default=64)
+    f.add_argument("--seed", type=int, default=7)
+    f.add_argument("--stop-after-minutes", type=float, default=0)
     e = sub.choices["export"]
     e.add_argument("--adapter", type=Path)
     e.add_argument("--out", type=Path, required=True)
@@ -571,6 +699,9 @@ def main():
     elif args.command == "adapt":
         args.run = args.run.expanduser()
         adapt(args)
+    elif args.command == "prefer":
+        args.run, args.adapter, args.pairs = (x.expanduser() for x in (args.run, args.adapter, args.pairs))
+        prefer(args)
     elif args.command == "export-hf":
         export_hf(args)
     else:

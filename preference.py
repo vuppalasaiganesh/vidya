@@ -1,124 +1,101 @@
-"""Preference optimization for Vidya (DPO and ORPO).
+"""Preference optimization for Vidya: DPO and ORPO on chosen/rejected reply pairs.
 
-Trains on pairwise preference data (chosen vs rejected) after SFT.
-Works with the existing Vidya model and checkpoint format.
+Training runs on the open-weights adapter path:
+
+    python open_weights.py prefer --weights W --profile qwen3-8b --adapter RUN/step-002000 \\
+        --pairs pairs.jsonl --run runs/prefer --method dpo
+
+Each line of pairs.jsonl is {"messages": [... ending with a user turn], "chosen": "...",
+"rejected": "..."} or {"prompt": "...", "chosen": "...", "rejected": "..."}. Make pairs
+with generate_preference_data.py, which keeps only automatically verified answers.
+
+DPO compares against the starting adapter. Its log-probabilities are computed once
+before training and cached, so no second copy of the model is held in memory.
 """
-from dataclasses import asdict
-from pathlib import Path
-import argparse
-import json
+import hashlib
 import math
-import time
 
 import torch
 from torch.nn import functional as F
 
-from model import param_groups
-from runtime import common, session, save, read_metadata, restore
-
 
 def dpo_loss(policy_chosen, policy_rejected, ref_chosen, ref_rejected, beta=0.1):
-    """Direct Preference Optimization loss."""
-    pi_logratios = policy_chosen - policy_rejected
-    ref_logratios = ref_chosen - ref_rejected
-    logits = beta * (pi_logratios - ref_logratios)
-    return -F.logsigmoid(logits).mean()
+    """Direct Preference Optimization (Rafailov et al., 2023) on summed reply log-probabilities."""
+    margin = (policy_chosen - ref_chosen) - (policy_rejected - ref_rejected)
+    return -F.logsigmoid(beta * margin).mean()
 
 
-def orpo_loss(policy_chosen, policy_rejected, beta=0.1):
-    """Odds Ratio Preference Optimization (no reference model needed)."""
-    log_odds = (policy_chosen - policy_rejected) - math.log(beta)
-    return -F.logsigmoid(log_odds).mean()
+def log_odds(mean_logprob):
+    """log(p / (1 - p)) for a per-token mean log-probability, computed stably."""
+    mean_logprob = mean_logprob.clamp(max=-1e-6)
+    return mean_logprob - torch.log(-torch.expm1(mean_logprob))
 
 
-def sequence_logprob(logits, labels):
-    """Average log-prob of the sequence (assistant tokens only, ignore prompt)."""
-    shift_logits = logits[..., :-1, :].contiguous()
-    shift_labels = labels[..., 1:].contiguous()
-    loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)),
-                           shift_labels.view(-1), reduction="none")
-    # Mask prompt tokens if they are marked with -100
-    mask = shift_labels.view(-1) != -100
-    return -(loss * mask).sum() / mask.sum().clamp_min(1)
+def orpo_loss(chosen_mean, rejected_mean, weight=0.1):
+    """Odds Ratio Preference Optimization (Hong et al., 2024): SFT loss on the chosen reply
+    plus a penalty when the rejected reply's odds approach the chosen reply's."""
+    ratio = -F.logsigmoid(log_odds(chosen_mean) - log_odds(rejected_mean))
+    return (-chosen_mean + weight * ratio).mean()
 
 
-def train_preference(args, rt, data):
-    plan = {k: getattr(args, k) for k in
-            ("seed", "steps", "lr", "beta", "method", "batch", "accumulate")}
-    plan["world"] = rt.world
-    start = 0
-    if args.resume:
-        previous = read_metadata(args.resume, data)
-        if previous["plan"] != plan:
-            raise ValueError("Resume requires identical plan")
-        start = previous["step"]
-    net = rt.build(data, args.seed)
-    opt = torch.optim.AdamW(param_groups(net, 0.01), lr=args.lr, betas=(0.9, 0.95))
-    if args.resume:
-        restore(args.resume, net, opt)
-
-    # Optional frozen reference model for DPO
-    ref = None
-    if args.method == "dpo" and args.ref:
-        ref = rt.build(data, args.seed)
-        restore(args.ref, ref, None)
-        ref.eval()
-        for p in ref.parameters():
-            p.requires_grad_(False)
-
-    log = args.run / "metrics.jsonl"
-    rt.emit(dict(plan=plan, start=start), log)
-
-    for step in range(start + 1, args.steps + 1):
-        tick = time.monotonic()
-        net.train()
-        opt.zero_grad(set_to_none=True)
-        total_loss = 0.0
-        for _ in range(args.accumulate):
-            # Expect data to yield (prompt_ids, chosen_ids, rejected_ids)
-            prompt, chosen, rejected = data.preference_batch(rt.device)
-            with rt.precision():
-                chosen_logits = net(torch.cat([prompt, chosen], 1))
-                rejected_logits = net(torch.cat([prompt, rejected], 1))
-                pol_c = sequence_logprob(chosen_logits, torch.cat([prompt, chosen], 1))
-                pol_r = sequence_logprob(rejected_logits, torch.cat([prompt, rejected], 1))
-                if args.method == "dpo" and ref is not None:
-                    with torch.no_grad():
-                        ref_c = sequence_logprob(ref(torch.cat([prompt, chosen], 1)),
-                                                 torch.cat([prompt, chosen], 1))
-                        ref_r = sequence_logprob(ref(torch.cat([prompt, rejected], 1)),
-                                                 torch.cat([prompt, rejected], 1))
-                    loss = dpo_loss(pol_c, pol_r, ref_c, ref_r, args.beta)
-                else:
-                    loss = orpo_loss(pol_c, pol_r, args.beta)
-            rt.backward(loss / args.accumulate)
-            total_loss += loss.item()
-        norm = rt.step(net, opt)
-        rt.emit(dict(step=step, loss=total_loss / args.accumulate,
-                     grad_norm=norm, tokens_s=0), log)
-        if step % args.save_every == 0 or step == args.steps:
-            save(rt, args.run, net, opt, dict(config=asdict(data.cfg),
-                 step=step, plan=plan, method=args.method))
+def messages_of(row):
+    if "messages" in row:
+        messages = row["messages"]
+    elif isinstance(row.get("prompt"), str):
+        messages = [dict(role="user", content=row["prompt"])]
+    else:
+        raise ValueError("A pair needs messages or a prompt")
+    if not messages or messages[-1].get("role") != "user":
+        raise ValueError("The prompt must end with a user turn")
+    return messages
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    common(p)
-    p.add_argument("--run", required=True, type=Path)
-    p.add_argument("--resume", type=Path)
-    p.add_argument("--ref", type=Path, help="Reference checkpoint for DPO")
-    p.add_argument("--method", choices=["dpo", "orpo"], default="orpo")
-    p.add_argument("--beta", type=float, default=0.1)
-    p.add_argument("--steps", type=int, default=100)
-    p.add_argument("--lr", type=float, default=5e-6)
-    p.add_argument("--batch", type=int, default=1)
-    p.add_argument("--accumulate", type=int, default=4)
-    p.add_argument("--save-every", type=int, default=25)
-    p.add_argument("--seed", type=int, default=42)
-    args = p.parse_args()
-    with session(args) as (rt, data):
-        train_preference(args, rt, data)
+def encode_reply(messages, reply, tok, context):
+    """(ids, labels) for prompt + reply, with loss only on the final reply."""
+    from finetune import encode
+    from inference import prompt_ids
+    row, _ = encode(messages + [dict(role="assistant", content=reply)], tok, context)
+    prefix = len(prompt_ids(messages, tok))
+    row = row.long()
+    row[1, : max(0, prefix - 1)] = -100
+    return row
+
+
+def encode_pair(row, tok, context):
+    messages = messages_of(row)
+    if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("chosen", "rejected")):
+        raise ValueError("A pair needs nonempty chosen and rejected replies")
+    return encode_reply(messages, row["chosen"], tok, context), encode_reply(messages, row["rejected"], tok, context)
+
+
+def split_of(row, valid_share=0.05):
+    key = " ".join(m["content"] for m in messages_of(row) if m.get("role") == "user")
+    return "valid" if int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % 1000 < valid_share * 1000 else "train"
+
+
+def reply_logprob(net, row, device):
+    """Summed log-probability of the reply tokens and their count."""
+    ids, labels = row[0][None].to(device), row[1][None].to(device)
+    logits = net(ids)
+    nll = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(), ignore_index=-100, reduction="none")
+    count = (labels != -100).sum()
+    return -nll.sum(), count
+
+
+def pair_loss(method, beta, policy, reference=None):
+    """policy = (chosen_sum, chosen_count, rejected_sum, rejected_count); reference = (chosen_sum, rejected_sum)."""
+    chosen, chosen_n, rejected, rejected_n = policy
+    if method == "dpo":
+        return dpo_loss(chosen, rejected, torch.tensor(reference[0]), torch.tensor(reference[1]), beta)
+    return orpo_loss(chosen / chosen_n, rejected / rejected_n, beta)
+
+
+def reward_margin(method, beta, policy, reference=None):
+    chosen, chosen_n, rejected, rejected_n = (float(x) for x in policy)
+    if method == "dpo":
+        return beta * ((chosen - reference[0]) - (rejected - reference[1]))
+    return chosen / chosen_n - rejected / rejected_n
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Run preference training with: python open_weights.py prefer --help")

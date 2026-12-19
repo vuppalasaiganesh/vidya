@@ -313,17 +313,18 @@ class Engine:
         return torch.multinomial(probs, 1, generator=generator).item()
 
     def token_confidence(self, logits) -> float:
-        """Return the probability of the top token (for early exit)."""
+        """Probability that the reply ends here (end-of-sequence token), for early exit."""
         probs = torch.softmax(logits.float(), dim=-1)
-        return float(probs.max())
+        return float(probs[self.eos])
 
     def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0,
                  prompt_cache=None, decode_stats=None, *, min_p=0.05, top_k=0, frequency_penalty=0.0,
                  early_exit_confidence=0.0):
         """Generate with deepened controls.
 
-        early_exit_confidence: if > 0, stop early when top-token prob exceeds this value
-        after a minimum number of tokens (useful for short factual answers).
+        early_exit_confidence: if > 0, finish once the end-of-reply probability reaches this
+        value after a minimum number of tokens, even when sampling picked another token
+        (useful for short factual answers). A confident ordinary word never ends the reply.
         """
         if not ids or maximum < 1 or len(ids) > self.cfg.context:
             raise ValueError("Expected a nonempty prompt and a positive output budget")
@@ -356,13 +357,14 @@ class Engine:
         for i in range(maximum):
             if cancelled.is_set():
                 return
+            speculated = bool(pending)
             token = pending.pop(0) if pending else self.pick(
                 logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty,
                 min_p=min_p, top_k=top_k, frequency_penalty=frequency_penalty)
             stop = token == self.eos
             # Confidence-based early exit
-            if (early_exit_confidence > 0 and i >= min_tokens_before_exit
-                    and not stop and self.token_confidence(logits) >= early_exit_confidence):
+            if (early_exit_confidence > 0 and i >= min_tokens_before_exit and not stop
+                    and not speculated and self.token_confidence(logits) >= early_exit_confidence):
                 stop = True
             if not stop:
                 output.append(token)

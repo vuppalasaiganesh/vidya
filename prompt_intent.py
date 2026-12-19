@@ -18,6 +18,20 @@ LEXICON = {
 }
 
 
+# Ordinary words that sit close to a lexicon word and must never be "corrected".
+COMMON = {"red", "mode", "made", "mail", "male", "cod", "core", "cord", "card", "care", "rail", "trail",
+          "rain", "gain", "sound", "token", "tokens", "seconds", "second", "stone", "store", "story",
+          "pythons", "scenic", "scent", "craft", "create", "creature", "engineer", "context", "contest"}
+
+GOALS = [
+    ("video_generation", {"video", "videos", "clip", "clips", "scene", "scenes", "seconds"}),
+    ("audio_generation", {"audio", "sound", "voice", "speak", "speech", "music"}),
+    ("image_generation", {"image", "images", "picture", "draw", "render", "art", "artwork", "photo"}),
+    ("analysis", {"analyze", "analyse", "understand", "explain", "summarize", "summarise"}),
+    ("retrieval", {"search", "find", "rag", "retrieve", "memory", "recall"}),
+]
+
+
 def normalize_text(text: str) -> str:
     """Basic cleanup: lower, strip extra spaces, remove zero-width chars."""
     text = re.sub(r"[\u200b-\u200d\ufeff]", "", text)
@@ -25,38 +39,48 @@ def normalize_text(text: str) -> str:
     return text
 
 
-def correct_spelling(word: str, lexicon: set = LEXICON, cutoff: float = 0.6) -> str:
-    """Fuzzy-match a single word against the lexicon."""
-    if word in lexicon or len(word) < 3:
+def tidy(text: str) -> str:
+    """Remove zero-width characters and extra spaces, keeping the user's words, case and punctuation."""
+    text = re.sub(r"[\u200b-\u200d\ufeff]", "", str(text))
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def correct_spelling(word: str, lexicon: set = LEXICON, cutoff: float = 0.8) -> str:
+    """Fix a clear misspelling of a lexicon word ("vdeo" -> "video"); leave every other word alone.
+
+    A real word that merely looks similar ("red", "mode", "rendering") is not changed: the
+    match must be close, start with the same letter and be about the same length.
+    """
+    low = word.lower()
+    if low in lexicon or len(low) < 3 or not low.isalpha():
         return word
-    matches = get_close_matches(word, lexicon, n=1, cutoff=cutoff)
-    return matches[0] if matches else word
+    if any(low.startswith(w) and len(low) - len(w) <= 3 for w in lexicon):
+        return word  # an inflection such as "rendering" or "trained"
+    matches = [m for m in get_close_matches(low, lexicon, n=3, cutoff=cutoff)
+               if m[0] == low[0] and abs(len(m) - len(low)) <= 2 and low not in COMMON]
+    if not matches:
+        return word
+    return matches[0].capitalize() if word[0].isupper() else matches[0]
 
 
 def correct_prompt(text: str) -> str:
-    """Correct spelling of words in a prompt using the lexicon."""
-    words = re.findall(r"\b\w+\b", normalize_text(text))
-    corrected = [correct_spelling(w) for w in words]
-    return " ".join(corrected)
+    """The text with clear misspellings of lexicon words fixed; everything else is kept as written."""
+    return re.sub(r"[A-Za-z]+", lambda m: correct_spelling(m.group()), tidy(text))
 
 
 def extract_intention(raw: str) -> dict:
-    """Recover the user's likely intention from noisy or gibberish input.
+    """Recover the user's likely intention from noisy input.
 
-    Returns a structured dict with cleaned prompt, detected goals, and confidence.
+    "cleaned" (lower case, typos fixed) is only used to detect goals. "suggested_prompt" keeps
+    the user's own words, because models handle typos and a wrong "fix" changes the meaning.
     """
-    cleaned = correct_prompt(raw)
+    corrected = correct_prompt(raw)
+    cleaned = normalize_text(corrected)
+    words = set(re.findall(r"[a-z]+", cleaned))
     goals = []
-    if any(k in cleaned for k in ("video", "clip", "scene", "seconds")):
-        goals.append("video_generation")
-    if any(k in cleaned for k in ("audio", "sound", "voice", "speak")):
-        goals.append("audio_generation")
-    if any(k in cleaned for k in ("image", "picture", "draw", "render", "art")):
-        goals.append("image_generation")
-    if any(k in cleaned for k in ("analyze", "understand", "explain", "summarize")):
-        goals.append("analysis")
-    if any(k in cleaned for k in ("search", "find", "rag", "retrieve", "memory")):
-        goals.append("retrieval")
+    for goal, keys in GOALS:
+        if words & keys:
+            goals.append(goal)
     if not goals:
         goals.append("general_chat")
 
@@ -67,18 +91,16 @@ def extract_intention(raw: str) -> dict:
     return {
         "original": raw,
         "cleaned": cleaned,
+        "corrected": corrected,
         "goals": goals,
         "confidence": round(confidence, 2),
-        "suggested_prompt": cleaned or raw.strip()
+        "suggested_prompt": tidy(raw),
     }
 
 
 def robust_prompt(raw: str, min_confidence: float = 0.3) -> str:
-    """Return a cleaned prompt ready for the model. Falls back to original if too noisy."""
-    info = extract_intention(raw)
-    if info["confidence"] >= min_confidence:
-        return info["suggested_prompt"]
-    return raw.strip()
+    """The prompt to send on: the user's own words, tidied. Typos are left for the model to read."""
+    return tidy(raw)
 
 
 if __name__ == "__main__":
