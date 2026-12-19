@@ -31,10 +31,11 @@ class AcceleratorMatrix:
             del self.codes, self.scales
 
     def decode(self, rows):
-        values = self.codes[rows].float()
+        raw = self.codes[rows]
         if self.bits == 4:
-            high = torch.floor(values / 16)
-            values = torch.stack((values - high*16, high), -1) - 8
+            values = (torch.stack((raw & 15, raw >> 4), -1).to(torch.int8) - 8).float()
+        else:
+            values = raw.float()
         weights = values.reshape(-1, self.k//64, 64) * self.scales[rows].unsqueeze(-1)
         return weights.reshape(-1, self.k).half()
 

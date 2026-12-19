@@ -108,7 +108,7 @@ class PromptCache:
 
 
 class Engine:
-    def __init__(self, root, threads=4, device="cpu", dense=False, *, prefill=None, expand_mb=0, speculate=0):
+    def __init__(self, root, threads=4, device="cpu", dense=False, *, prefill=None, expand_mb=0, speculate=0, kv_quant=False):
         root = Path(root)
         info = json.loads((root / "bundle.json").read_text())
         self.profile, self.mode = info["profile"], info["precision"]
@@ -135,7 +135,10 @@ class Engine:
             raise ValueError("Use a nonnegative expansion budget with packed GPU inference")
         if type(speculate) is not int or not 0 <= speculate <= 8:
             raise ValueError("Choose 0 to 8 speculative tokens")
+        if type(kv_quant) is not bool:
+            raise ValueError("kv_quant must be boolean")
         self.speculate = speculate
+        self.kv_quant = kv_quant
         remaining = expand_mb * 1024**2
         self.expanded_bytes = 0
         if dense and not gpu:
@@ -201,12 +204,30 @@ class Engine:
             if c.qk_norm:
                 q = F.rms_norm(q, (h,), w[p+"q_norm.weight"], 1e-6)
                 k = F.rms_norm(k, (h,), w[p+"k_norm.weight"], 1e-6)
+            use_kv_q = getattr(self, "kv_quant", False) and not sparse
             if i not in cache:
                 if start:
                     raise ValueError("Missing attention prefix")
-                cache[i] = x.new_empty((2, c.kv_heads, layout.size if sparse else capacity, h))
+                if use_kv_q:
+                    cache[i] = (
+                        torch.empty((2, c.kv_heads, capacity, h), dtype=torch.int8, device=x.device),
+                        torch.empty((2, c.kv_heads, capacity, 1), dtype=x.dtype, device=x.device),
+                    )
+                else:
+                    cache[i] = x.new_empty((2, c.kv_heads, layout.size if sparse else capacity, h))
             if sparse:
                 keys, values = layout.write(cache[i], rotate(k, cos, sin), v)
+            elif use_kv_q:
+                q_buf, s_buf = cache[i]
+                if q_buf.size(2) < end:
+                    raise ValueError("Attention cache capacity exceeded")
+                rot_k = rotate(k, cos, sin)
+                for idx_kv, tensor in enumerate((rot_k, v)):
+                    sc = tensor.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127.0
+                    q_buf[idx_kv, :, start:end] = (tensor / sc).round().clamp(-127, 127).to(torch.int8)
+                    s_buf[idx_kv, :, start:end] = sc.to(x.dtype)
+                keys = q_buf[0, :, :end].to(x.dtype) * s_buf[0, :, :end]
+                values = q_buf[1, :, :end].to(x.dtype) * s_buf[1, :, :end]
             else:
                 if cache[i].size(2) < end:
                     raise ValueError("Attention cache capacity exceeded")
@@ -252,26 +273,47 @@ class Engine:
         return F.normalize(total, dim=0).cpu().numpy().astype("<f4")
 
     @staticmethod
-    def pick(logits, temperature, top_p=1.0, generator=None, seen=(), repetition_penalty=1.0):
-        if repetition_penalty > 1.0 and seen:
+    def pick(logits, temperature, top_p=1.0, generator=None, seen=(), repetition_penalty=1.0,
+             *, min_p=0.0, top_k=0, frequency_penalty=0.0):
+        if (repetition_penalty > 1.0 or frequency_penalty > 0.0) and seen:
             logits = logits.float().clone()
-            idx = torch.tensor(list(set(seen[-256:])), dtype=torch.long, device=logits.device)
-            logits[idx] = torch.where(logits[idx] > 0, logits[idx] / repetition_penalty,
-                                      logits[idx] * repetition_penalty)
+            recent = seen[-256:]
+            if repetition_penalty > 1.0:
+                idx = torch.tensor(list(set(recent)), dtype=torch.long, device=logits.device)
+                logits[idx] = torch.where(logits[idx] > 0, logits[idx] / repetition_penalty,
+                                          logits[idx] * repetition_penalty)
+            if frequency_penalty > 0.0:
+                counts = {}
+                for tok_id in recent:
+                    counts[tok_id] = counts.get(tok_id, 0) + 1
+                f_idx = torch.tensor(list(counts.keys()), dtype=torch.long, device=logits.device)
+                f_cnt = torch.tensor(list(counts.values()), dtype=logits.dtype, device=logits.device)
+                logits[f_idx] = logits[f_idx] - float(frequency_penalty) * f_cnt
         if not temperature:
             return logits.argmax().item()
         probs = (logits.float()/temperature).softmax(0)
         # CPU generator for repeatable seeded requests. Keep unseeded CUDA sampling local.
         if generator is not None or probs.device.type != "cuda":
             probs = probs.cpu()
+        filtered = False
+        if 0.0 < min_p <= 1.0:
+            probs = probs.masked_fill(probs < float(min_p) * probs.max(), 0.0)
+            filtered = True
+        if top_k and 0 < int(top_k) < probs.numel():
+            k_vals, k_idx = probs.topk(int(top_k))
+            probs = torch.zeros_like(probs).scatter(0, k_idx, k_vals)
+            filtered = True
         if top_p < 1:
+            if filtered:
+                probs = probs / probs.sum().clamp_min(1e-12)
             # Nucleus sampling: keep the smallest set of tokens whose mass reaches top_p.
             ranked, order = probs.sort(descending=True)
             keep = ranked.cumsum(0) - ranked < top_p
             probs = torch.zeros_like(probs).scatter(0, order, ranked.masked_fill(~keep, 0))
         return torch.multinomial(probs, 1, generator=generator).item()
 
-    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0, prompt_cache=None, decode_stats=None):
+    def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0,
+                 prompt_cache=None, decode_stats=None, *, min_p=0.0, top_k=0, frequency_penalty=0.0):
         if not ids or maximum < 1 or len(ids) > self.cfg.context:
             raise ValueError("Expected a nonempty prompt and a positive output budget")
         maximum = min(maximum, self.cfg.context - len(ids) + 1)
@@ -292,7 +334,7 @@ class Engine:
         if prompt_cache is not None and cache is prompt_cache.layers:
             prompt_cache.ready = True
         lookup, pending = None, []
-        if (getattr(self, "speculate", 0) and not temperature and repetition_penalty == 1
+        if (getattr(self, "speculate", 0) and not temperature and repetition_penalty == 1 and frequency_penalty == 0
                 and not getattr(self, "sparse", False) and maximum >= 4):
             from speculation import Lookup
             lookup = Lookup(ids, self.speculate)
@@ -300,7 +342,8 @@ class Engine:
             if cancelled.is_set():
                 return
             token = pending.pop(0) if pending else self.pick(
-                logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty)
+                logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty,
+                min_p=min_p, top_k=top_k, frequency_penalty=frequency_penalty)
             stop = token == self.eos
             if not stop:
                 output.append(token)

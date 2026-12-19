@@ -21,7 +21,15 @@ def normalize(text):
 
 
 def reward(text, answers, metric):
-    text = normalize(text)
+    from boost import final_answer, normalize as norm_math, split_thinking
+    visible = split_thinking(text)[1] or text or ""
+    if metric == "math":
+        pred = final_answer(text)
+        if pred is None:
+            return 0.0
+        targets = {norm_math(a) for a in answers}
+        return 1.0 if pred in targets else 0.0
+    text = normalize(visible)
     if metric == "steps":
         # A lucky final guess earns nothing if the first intermediate result is wrong.
         if not re.fullmatch(r"-?[0-9]+(?:, *-?[0-9]+)*", text):
@@ -52,9 +60,15 @@ def reward(text, answers, metric):
                (sum(tokens.values()) + len(a.split())) for a in answers)
 
 
-def advantages(scores):
+def advantages(scores, std_norm=False):
     if scores.numel() < 2:
         raise ValueError("At least two completions are required")
+    if std_norm:
+        centered = scores - scores.mean()
+        std = scores.std(unbiased=False)
+        if float(std) < 1e-8:
+            return torch.zeros_like(scores)
+        return centered / (std + 1e-6)
     return scores - (scores.sum()-scores)/(scores.numel()-1)
 
 
@@ -85,10 +99,21 @@ def rollout(net, rt, prompt, eos, plan, seed):
     seq = torch.tensor(prompt, device=rt.device).expand(plan["group"], -1)
     active = torch.ones(plan["group"], dtype=torch.bool, device=rt.device)
     masks = []
+    cache = {}
+    use_cache = True
     # Every rank executes identical forward counts even if all its samples end.
-    for _ in range(plan["length"]):
+    for step_idx in range(plan["length"]):
         with rt.precision():
-            logits = net(seq, last_only=True)[:, -1].float()
+            if use_cache:
+                try:
+                    inp = seq if step_idx == 0 else seq[:, -1:]
+                    pos = 0 if step_idx == 0 else len(prompt) + step_idx - 1
+                    logits = net(inp, last_only=True, cache=cache, pos=pos)[:, -1].float()
+                except TypeError:
+                    use_cache = False
+                    logits = net(seq, last_only=True)[:, -1].float()
+            else:
+                logits = net(seq, last_only=True)[:, -1].float()
         probs = F.softmax(logits/plan["temperature"], -1)
         token = torch.multinomial(probs.cpu(), 1, generator=gen).squeeze(1).to(rt.device)
         token = torch.where(active, token, eos)
@@ -99,7 +124,7 @@ def rollout(net, rt, prompt, eos, plan, seed):
 
 
 def update(net, opt, rt, seq, mask, scores, plan):
-    advantage = advantages(scores)
+    advantage = advantages(scores, std_norm=bool(plan.get("grpo", False)))
     signal = rt.sum((scores.max() != scores.min()).float()).item()
     opt.zero_grad(set_to_none=True)
     if not signal:
@@ -107,6 +132,7 @@ def update(net, opt, rt, seq, mask, scores, plan):
     net.train()
     value = torch.zeros((), device=rt.device)
     length = plan["length"]
+    entropy_coef = float(plan.get("entropy_coef", 0.0) or 0.0)
     # Recompute each trajectory with gradients, without retaining a whole group.
     for i in range(plan["group"]):
         with rt.precision():
@@ -114,6 +140,11 @@ def update(net, opt, rt, seq, mask, scores, plan):
             pred = logits[0, -length:].float()/plan["temperature"]
             nll = F.cross_entropy(pred, seq[i, -length:], reduction="none")
             loss = (nll*mask[i]).sum()*advantage[i]/plan["group"]
+            if entropy_coef > 0.0:
+                log_p = F.log_softmax(pred, dim=-1)
+                ent = -(log_p.exp() * log_p).sum(dim=-1)
+                active_n = mask[i].float().sum().clamp_min(1.0)
+                loss = loss - entropy_coef * (ent * mask[i]).sum() / (active_n * plan["group"])
         rt.backward(loss + 0.01*balance/plan["group"])
         value += loss.detach()
         del pred, logits, nll, loss
@@ -134,6 +165,10 @@ def train(args, rt, data):
             raise ValueError("Reward dataset differs across ranks")
     plan = {k: getattr(args, k) for k in
             ("steps", "group", "length", "lr", "temperature", "metric", "seed")}
+    if getattr(args, "grpo", False):
+        plan["grpo"] = True
+    if getattr(args, "entropy_coef", 0.0) > 0.0:
+        plan["entropy_coef"] = float(args.entropy_coef)
     plan.update(world=rt.world, tasks=sha, stage="reinforce", template="vidya-dialogue-v1")
     parent = args.resume or args.base
     info = read_metadata(parent, data)
@@ -186,7 +221,9 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--temperature", type=float, default=1.)
-    p.add_argument("--metric", choices=["exact", "f1", "words", "steps"], default="exact")
+    p.add_argument("--metric", choices=["exact", "f1", "words", "steps", "math"], default="exact")
+    p.add_argument("--grpo", action="store_true", help="Use GRPO group-std advantage normalization")
+    p.add_argument("--entropy-coef", type=float, default=0.0, help="Optional entropy bonus weight")
     args = p.parse_args()
     if (args.group < 2 or min(args.steps, args.length, args.interval) < 1 or
             not 0 < args.lr < 1 or not 0.01 <= args.temperature <= 2):

@@ -182,7 +182,7 @@ class Block(nn.Module):
             self.q_norm = nn.RMSNorm(d // c.heads, eps=1e-6)
             self.k_norm = nn.RMSNorm(d // c.heads, eps=1e-6)
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, cache=None, pos=0):
         b, t, d = x.shape
         c = self.c
         parts = self.qkv(self.norm1(x)).split((d, self.k, self.k), -1)
@@ -191,8 +191,25 @@ class Block(nn.Module):
             q, k = self.q_norm(q), self.k_norm(k)
         cos, sin = cos.to(q.dtype), sin.to(q.dtype)
         q, k = rotate(q, cos, sin), rotate(k, cos, sin)
-        # Grouped heads share K/V inside the kernel instead of copying them per query head.
-        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        if cache is not None:
+            store, layer_idx = cache
+            if layer_idx in store:
+                past_k, past_v = store[layer_idx]
+                k = torch.cat((past_k, k), dim=2)
+                v = torch.cat((past_v, v), dim=2)
+            store[layer_idx] = (k, v)
+            if t == 1:
+                attn = F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=True)
+            elif k.size(2) == t:
+                attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            else:
+                k_pos = torch.arange(k.size(2), device=x.device)
+                q_pos = torch.arange(pos, pos + t, device=x.device)
+                mask = k_pos[None, :] <= q_pos[:, None]
+                attn = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False, enable_gqa=True)
+        else:
+            # Grouped heads share K/V inside the kernel instead of copying them per query head.
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         x = x + self.out(attn.transpose(1, 2).reshape(b, t, d))
         if c.experts > 1:
             y = self.norm2(x)
@@ -231,17 +248,22 @@ class Vidya(nn.Module):
     def reset_rope(self):
         self.cos, self.sin = rope_tables(self.c, self.tokens.weight.device)
 
-    def forward(self, ids, return_aux=False, last_only=False, prefix=None):
-        t = ids.shape[1] + (prefix.shape[1] if prefix is not None else 0)
-        if t > self.c.context:
+    def forward(self, ids, return_aux=False, last_only=False, prefix=None, cache=None, pos=0):
+        use_prefix = prefix is not None and (cache is None or pos == 0)
+        t = ids.shape[1] + (prefix.shape[1] if use_prefix else 0)
+        if pos < 0 or pos + t > self.c.context:
             raise ValueError("Input exceeds context")
         x = self.tokens(ids)
-        if prefix is not None:
+        if use_prefix:
             x = torch.cat((prefix.to(x), x), dim=1)
+        cos_s, sin_s = self.cos[pos:pos + t], self.sin[pos:pos + t]
         penalties = []
-        for block in self.blocks:
-            args = (x, self.cos[:t], self.sin[:t])
-            x = checkpoint(block, *args, use_reentrant=False) if self.training and self.recompute else block(*args)
+        for idx, block in enumerate(self.blocks):
+            if cache is not None:
+                x = block(x, cos_s, sin_s, cache=(cache, idx), pos=pos)
+            else:
+                args = (x, cos_s, sin_s)
+                x = checkpoint(block, *args, use_reentrant=False) if self.training and self.recompute else block(*args)
             if self.c.experts > 1:
                 x, penalty = x
                 if penalty is not None:

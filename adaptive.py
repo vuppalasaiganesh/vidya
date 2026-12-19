@@ -1,8 +1,9 @@
 """Bounded, tool-free draft and critique passes over an already assembled prompt."""
 import re
+import threading
 import time
 
-from boost import split_thinking
+from boost import final_answer, split_thinking
 from dialogue import encode_turns
 from grounding import audit_answer
 from verification import verify
@@ -91,7 +92,13 @@ def refine(engine, ids, question, evidence, mode, event, limit, notify=lambda st
         checks = verify(draft, evidence, question)
         if checks["flagged"]:
             info["verification_warnings"] = info.get("verification_warnings", 0) + checks["flagged"]
-            feedback = " Recheck " + ", ".join(sorted({f["kind"] for f in checks["findings"] if f["issue"]})) + "."
+            specifics = []
+            for f in checks["findings"]:
+                if f["issue"]:
+                    detail = f"{f['kind']} ({f['claim'][:60]}: {f['issue']})" if f["kind"] == "Arithmetic" else f["kind"]
+                    if detail not in specifics:
+                        specifics.append(detail)
+            feedback = " Recheck " + "; ".join(specifics[:2]) + "."
         if (checks["flagged"] or (report["flagged"] and evidence)) and step == 0 and requested == 1:
             # Auto can escalate once when a proposed answer has evidence warnings.
             requested = 2
@@ -106,3 +113,66 @@ def refine(engine, ids, question, evidence, mode, event, limit, notify=lambda st
     if not info["applied"]:
         info.setdefault("fallback", "no usable revision")
     return suggestion, info
+
+
+def score_candidate(draft, question="", evidence=()):
+    """Deterministic verifier score for a candidate answer (higher is better)."""
+    clean = split_thinking(draft or "")[1].strip()
+    if (not clean or any(tag in clean for tag in ("<eos>", "<tool_call>", "<think>"))
+            or suspicious(clean) or has_secret(clean)):
+        return dict(usable=False, score=-10.0, flagged=1, text="", key=None)
+    checks = verify(clean, evidence, question)
+    audit = audit_answer(clean, evidence) if evidence else dict(flagged=0)
+    v_flags = int(checks.get("flagged", 0))
+    a_flags = int(audit.get("flagged", 0))
+    score = 1.0 - 0.65 * v_flags - 0.45 * a_flags
+    if checks.get("checked", 0) > 0 and v_flags == 0:
+        score += 0.25
+    return dict(
+        usable=True,
+        score=score,
+        flagged=v_flags + a_flags,
+        text=clean,
+        key=final_answer(clean),
+    )
+
+
+def best_of_n(engine, ids, question="", evidence=(), n=3, limit=160, temperature=0.25,
+              min_p=0.08, event=None, prompt_cache=None):
+    """Sample N candidates sharing one PromptCache and select the highest-verified consensus winner."""
+    event = event or threading.Event()
+    scored = []
+    key_counts = {}
+    for i in range(max(1, int(n))):
+        if event.is_set():
+            break
+        temp = 0.0 if i == 0 else float(temperature)
+        kw = dict(seed=17 + i)
+        if prompt_cache is not None:
+            kw["prompt_cache"] = prompt_cache
+        if temp > 0.0 and min_p > 0.0:
+            kw["min_p"] = float(min_p)
+        try:
+            gen = engine.generate(ids, limit, temp, event, **kw)
+            raw = "".join(piece for piece, _ in gen)
+        except TypeError:
+            kw.pop("min_p", None)
+            kw.pop("prompt_cache", None)
+            raw = "".join(piece for piece, _ in engine.generate(ids, limit, temp, event, **kw))
+        item = score_candidate(raw, question=question, evidence=evidence)
+        if item["usable"]:
+            scored.append(item)
+            if item["key"] is not None:
+                key_counts[item["key"]] = key_counts.get(item["key"], 0) + 1
+    if not scored:
+        return dict(answer="", score=0.0, candidates=0, verified=False)
+    for item in scored:
+        consensus = (key_counts.get(item["key"], 1) - 1) * 0.20 if item["key"] is not None else 0.0
+        item["total"] = round(item["score"] + consensus, 4)
+    winner = max(scored, key=lambda it: it["total"])
+    return dict(
+        answer=winner["text"],
+        score=winner["total"],
+        candidates=len(scored),
+        verified=(winner["flagged"] == 0),
+    )

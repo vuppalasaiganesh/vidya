@@ -30,7 +30,7 @@ from local_tools import enrich, options
 
 CHAT_KEYS = {"model", "messages", "temperature", "max_tokens", "max_completion_tokens",
              "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
-             "stop", "top_p", "n", "seed", "user", "response_format",
+             "stop", "top_p", "min_p", "top_k", "n", "seed", "user", "response_format",
              "frequency_penalty", "presence_penalty", "repetition_penalty"}
 
 
@@ -102,6 +102,12 @@ def request_args(body, engine, trim=False, *, smart=False, pins=None):
     rep = body.get("repetition_penalty", 1.0)
     if type(rep) not in (int, float) or not 1.0 <= rep <= 2.0:
         raise ValueError("repetition_penalty must be in [1, 2].")
+    min_p = body.get("min_p", 0.0)
+    if type(min_p) not in (int, float) or not 0.0 <= min_p <= 1.0:
+        raise ValueError("min_p must be in [0, 1].")
+    top_k = body.get("top_k", 0)
+    if type(top_k) is not int or not 0 <= top_k <= 200:
+        raise ValueError("top_k must be an integer from 0 through 200.")
     if body.get("user") is not None and not isinstance(body["user"], str):
         raise ValueError("user must be a string.")
     if type(body.get("parallel_tool_calls", True)) is not bool:
@@ -156,7 +162,7 @@ def request_args(body, engine, trim=False, *, smart=False, pins=None):
     if room < 1:
         raise ValueError("Conversation is full. Start a new chat or shorten the message.")
     extra = dict(context_info=context_info, omitted=omitted, specs=specs, template=template, prefill=prefill, prefill_ids=prefill_ids,
-                 stops=stops, top_p=float(top_p), seed=seed, repetition_penalty=float(rep),
+                 stops=stops, top_p=float(top_p), min_p=float(min_p), top_k=int(top_k), seed=seed, repetition_penalty=float(rep),
                  usage=options.get("include_usage") is True,
                  parallel=body.get("parallel_tool_calls", True),
                  response_schema=response_schema)
@@ -687,6 +693,10 @@ class Handler(BaseHTTPRequestHandler):
             emit_piece(first)
             count, finish = 0, "stop"
             gen_kw = dict(repetition_penalty=extra["repetition_penalty"]) if extra["repetition_penalty"] != 1.0 else {}
+            if extra.get("min_p", 0.0) > 0.0:
+                gen_kw["min_p"] = extra["min_p"]
+            if extra.get("top_k", 0) > 0:
+                gen_kw["top_k"] = extra["top_k"]
             if prompt_cache is not None:
                 gen_kw["prompt_cache"] = prompt_cache
             stats = {}

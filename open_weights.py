@@ -137,22 +137,45 @@ def load_model(folder, profile, device, dtype):
 
 
 class LoRA(nn.Module):
-    """y = base(x) + (alpha / rank) * B(A(dropout(x))), with B starting at zero."""
-    def __init__(self, base, rank, alpha, dropout=0.05):
+    """y = base(x) + scale * B(A(dropout(x))), with optional rsLoRA scaling and DoRA magnitude."""
+    def __init__(self, base, rank, alpha, dropout=0.05, *, rslora=False, dora=False):
         super().__init__()
         self.base = base
-        self.rank, self.scale = rank, alpha / rank
+        self.rank = rank
+        self.rslora = bool(rslora)
+        self.dora = bool(dora)
+        self.scale = alpha / (math.sqrt(rank) if self.rslora else rank)
         self.a = nn.Parameter(torch.empty(rank, base.in_features))
         self.b = nn.Parameter(torch.zeros(base.out_features, rank))
         nn.init.kaiming_uniform_(self.a, a=math.sqrt(5))
         self.drop = nn.Dropout(dropout)
+        if self.dora:
+            if not hasattr(base, "weight") or base.weight.ndim != 2:
+                raise ValueError("DoRA requires a standard 2D linear weight (disable --four-bit).")
+            self.m = nn.Parameter(base.weight.detach().float().norm(p=2, dim=1))
+        else:
+            self.m = None
 
     def forward(self, x):
         delta = F.linear(F.linear(self.drop(x).to(self.a.dtype), self.a), self.b) * self.scale
-        return self.base(x) + delta.to(x.dtype)
+        out = self.base(x) + delta.to(x.dtype)
+        if self.dora:
+            full_w = self.base.weight.detach().float() + self.scale * (self.b.float() @ self.a.float())
+            denom = full_w.norm(p=2, dim=1).clamp_min(1e-8)
+            ratio = (self.m.float() / denom).to(out.dtype)
+            return out * ratio
+        return out
 
     def merged(self):
         return self.scale * (self.b.float() @ self.a.float())
+
+    def merged_weight(self, base_weight=None):
+        w0 = self.base.weight.detach().float() if base_weight is None else base_weight.float()
+        w = w0 + self.merged()
+        if self.dora:
+            denom = w.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
+            return w * (self.m.detach().float().unsqueeze(1) / denom)
+        return w
 
 
 def four_bit(net):
@@ -168,14 +191,14 @@ def four_bit(net):
     torch.cuda.empty_cache()
 
 
-def inject(net, rank, alpha, dropout=0.05):
+def inject(net, rank, alpha, dropout=0.05, *, rslora=False, dora=False):
     for p in net.parameters():
         p.requires_grad_(False)
     layers = {}
     for i, block in enumerate(net.blocks):
         for name in TARGETS:
             base = getattr(block, name)
-            lora = LoRA(base, rank, alpha, dropout).to(base.weight.device)
+            lora = LoRA(base, rank, alpha, dropout, rslora=rslora, dora=dora).to(base.weight.device)
             setattr(block, name, lora)
             layers[f"blocks.{i}.{name}"] = lora
     return layers
@@ -186,6 +209,8 @@ def adapter_state(layers):
     for key, lora in layers.items():
         out[key + ".a"] = lora.a.detach().float().cpu().contiguous()
         out[key + ".b"] = lora.b.detach().float().cpu().contiguous()
+        if lora.m is not None:
+            out[key + ".m"] = lora.m.detach().float().cpu().contiguous()
     return out
 
 
@@ -211,6 +236,8 @@ def load_adapter(folder, layers):
         for key, lora in layers.items():
             lora.a.copy_(state[key + ".a"])
             lora.b.copy_(state[key + ".b"])
+            if lora.m is not None:
+                lora.m.copy_(state[key + ".m"])
     return json.loads((folder / "adapter.json").read_text())
 
 
@@ -264,7 +291,10 @@ def adapt(args):
                 getattr(block, part).cuda()
         four_bit(net)
         net.reset_rope()
-    layers = inject(net, args.rank, args.alpha)
+    rslora = bool(getattr(args, "rslora", False))
+    dora = bool(getattr(args, "dora", False))
+    neftune = float(getattr(args, "neftune", 0.0) or 0.0)
+    layers = inject(net, args.rank, args.alpha, rslora=rslora, dora=dora)
     net.recompute = True
     context = min(args.context, net.c.context)
     train, valid = read_rows(args.train, tok, context), read_rows(args.valid, tok, context)
@@ -274,6 +304,12 @@ def adapt(args):
                 batch=args.batch, accumulate=args.accumulate, context=context, seed=args.seed,
                 four_bit=args.four_bit, base=hashlib.sha256((args.weights / "config.json").read_bytes()).hexdigest(),
                 train=digest(args.train), template=TEMPLATE)
+    if rslora:
+        plan["rslora"] = True
+    if dora:
+        plan["dora"] = True
+    if neftune > 0.0:
+        plan["neftune"] = neftune
     start = 0
     resume = latest(args.run)
     if resume:
@@ -295,12 +331,19 @@ def adapt(args):
             group["lr"] = lr
         net.train()
         total = 0.0
-        for _ in range(args.accumulate):
-            ids, labels = batch(rng.sample(train, min(args.batch, len(train))), device)
-            with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
-                loss = loss_of(net, ids, labels) / args.accumulate
-            (scaler.scale(loss) if scaler else loss).backward()
-            total += loss.item()
+        micro_batches = [batch(rng.sample(train, min(args.batch, len(train))), device) for _ in range(args.accumulate)]
+        total_targets = max(1, sum(int((lbl != -100).sum().item()) for _, lbl in micro_batches))
+        from finetune import neftune_hook
+        with neftune_hook(net, neftune):
+            for ids, labels in micro_batches:
+                with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+                    logits = net(ids)
+                    loss_sum = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
+                                               ignore_index=-100, reduction="sum")
+                    loss = loss_sum / float(total_targets)
+                (scaler.scale(loss) if scaler else loss).backward()
+                total += loss.item()
+                del logits, loss_sum, loss
         if scaler:
             scaler.unscale_(opt)
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -321,7 +364,7 @@ def adapt(args):
 
 
 def adapter_deltas(adapter, profile, allow_untuned=False):
-    """{vidya weight name: (A, B, scale)} from a saved adapter, and its metadata."""
+    """{vidya weight name: (A, B, scale, m_or_None)} from a saved adapter, and its metadata."""
     from safetensors.torch import load_file
     if not adapter:
         if not allow_untuned:
@@ -331,9 +374,21 @@ def adapter_deltas(adapter, profile, allow_untuned=False):
     if meta["plan"]["profile"] != profile:
         raise SystemExit("The adapter was trained for a different profile.")
     state = load_file(str(adapter / "adapter.safetensors"))
-    scale = meta["plan"]["alpha"] / meta["plan"]["rank"]
-    return {key + ".weight": (state[key + ".a"], state[key + ".b"], scale)
-            for key in {k.rsplit(".", 1)[0] for k in state}}, meta
+    rank = meta["plan"]["rank"]
+    scale = meta["plan"]["alpha"] / (math.sqrt(rank) if meta["plan"].get("rslora") else rank)
+    bases = {k.rsplit(".", 1)[0] for k in state}
+    return {key + ".weight": (state[key + ".a"], state[key + ".b"], scale, state.get(key + ".m"))
+            for key in bases}, meta
+
+
+def _apply_delta(weight, delta):
+    a, b, scale = delta[0], delta[1], delta[2]
+    m = delta[3] if len(delta) > 3 else None
+    merged = weight + scale * (b @ a)
+    if m is not None:
+        denom = merged.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
+        merged = merged * (m.float().unsqueeze(1) / denom)
+    return merged
 
 
 def hf_parts(name, weight, cfg):
@@ -394,8 +449,7 @@ def export_hf(args):
     for name in names:
         weight = source.get(name).float()
         if name in deltas:
-            a, b, scale = deltas[name]
-            weight += scale * (b @ a)
+            weight = _apply_delta(weight, deltas[name])
         for key, part in hf_parts(name, weight, cfg).items():
             part = part.to(torch.bfloat16).contiguous()
             if size + part.numel() * 2 > limit:
@@ -454,10 +508,9 @@ def export(args):
     for i, (name, spec) in enumerate(shapes.items()):
         weight = source.get(name).float()
         if name in deltas:
-            a, b, scale = deltas[name]
-            weight += scale * (b @ a)
+            weight = _apply_delta(weight, deltas[name])
         path = stage / f"weight-{i:04d}.safetensors"
-        save_file(pack(weight, args.precision), str(path))
+        save_file(pack(weight, args.precision, optimize=getattr(args, "optimize_scales", False)), str(path))
         index[name] = dict(file=path.name, shape=list(spec.shape), sha256=digest(path))
         if i % 20 == 0:
             print(f"{i + 1}/{len(shapes)} {name}", flush=True)
@@ -494,11 +547,15 @@ def main():
     a.add_argument("--eval-every", type=int, default=200)
     a.add_argument("--eval-rows", type=int, default=64)
     a.add_argument("--seed", type=int, default=7)
+    a.add_argument("--rslora", action="store_true", help="Use rank-stabilized LoRA scaling (alpha / sqrt(rank))")
+    a.add_argument("--dora", action="store_true", help="Use DoRA weight-decomposed magnitude adaptation")
+    a.add_argument("--neftune", type=float, default=0.0, help="NEFTune embedding noise alpha (e.g. 5.0)")
     a.add_argument("--stop-after-minutes", type=float, default=0)
     e = sub.choices["export"]
     e.add_argument("--adapter", type=Path)
     e.add_argument("--out", type=Path, required=True)
     e.add_argument("--precision", choices=("int4", "int8"), default="int4")
+    e.add_argument("--optimize-scales", action="store_true", help="Use MSE-optimal group-64 scale search")
     e.add_argument("--allow-untuned", action="store_true")
     h = sub.choices["export-hf"]
     h.add_argument("--adapter", type=Path)

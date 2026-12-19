@@ -1,8 +1,10 @@
 """Full-parameter supervised instruction tuning with assistant-only targets."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 
@@ -30,6 +32,64 @@ def encode(messages, tok, context, tools=None):
     prompts = [hashlib.sha256(" ".join(m["content"].split()).encode()).digest()
                for m in messages if m.get("role") == "user"]
     return torch.tensor([ids[:-1], labels[1:]], dtype=torch.int32), prompts
+
+
+@contextmanager
+def neftune_hook(net, alpha):
+    """Add NEFTune uniform noise to token embeddings during training (zero inference cost)."""
+    if not alpha or float(alpha) <= 0.0:
+        yield
+        return
+    scale = float(alpha)
+
+    def _add_noise(_mod, _inp, out):
+        if not net.training or out.ndim < 3:
+            return out
+        mag = scale / math.sqrt(max(1, out.size(1) * out.size(2)))
+        return out + torch.empty_like(out).uniform_(-1.0, 1.0) * mag
+
+    handle = net.tokens.register_forward_hook(_add_noise)
+    try:
+        yield
+    finally:
+        handle.remove()
+
+
+def pack_dialogues(rows, context):
+    """Pack short encoded [2, L] dialogue tensors into dense <= context bins (Best-Fit-Decreasing)."""
+    bins = []
+    lengths = []
+    for row in sorted(rows, key=lambda r: int(r.size(1)), reverse=True):
+        rlen = int(row.size(1))
+        if rlen > context:
+            raise ValueError("Dialogue row exceeds model context")
+        best_idx = -1
+        best_rem = context + 1
+        for idx, cur in enumerate(lengths):
+            rem = context - cur - rlen
+            if 0 <= rem < best_rem:
+                best_rem = rem
+                best_idx = idx
+        if best_idx >= 0:
+            bins[best_idx].append(row)
+            lengths[best_idx] += rlen
+        else:
+            bins.append([row])
+            lengths.append(rlen)
+    packed = []
+    for group in bins:
+        if len(group) == 1:
+            packed.append(group[0])
+        else:
+            parts = []
+            for pos, row in enumerate(group):
+                r = row.clone()
+                if pos > 0:
+                    # Never supervise predicting the first token of a new dialogue from the prior dialogue.
+                    r[1, 0] = -100
+                parts.append(r)
+            packed.append(torch.cat(parts, dim=1))
+    return packed
 
 
 class Dialogues:
@@ -82,6 +142,8 @@ class Dialogues:
 
 def run(args, rt, base):
     data = Dialogues(base, {"train": args.train, "validation": args.valid})
+    if getattr(args, "pack", False):
+        data.rows["train"] = pack_dialogues(data.rows["train"], base.cfg.context)
     if rt.world > 1:
         hashes = [None] * rt.world
         torch.distributed.all_gather_object(hashes, data.id)
@@ -92,6 +154,11 @@ def run(args, rt, base):
     plan = dict(stage="sft", template=TEMPLATE, dialogues=data.id, world=rt.world,
                 seed=args.seed, batch=args.batch, accumulate=args.accumulate,
                 steps=args.steps, warmup=args.warmup, lr=args.lr)
+    neftune = float(getattr(args, "neftune", 0.0) or 0.0)
+    if neftune > 0.0:
+        plan["neftune"] = neftune
+    if getattr(args, "pack", False):
+        plan["pack"] = True
     start = tokens_seen = 0
     if args.resume:
         if meta["plan"] != plan:
@@ -125,16 +192,17 @@ def run(args, rt, base):
             batches.append(data.batch("train", ids, rt.device))
         targets = rt.sum(sum((y != -100).sum() for _, y in batches)).item()
         total = torch.zeros((), device=rt.device)
-        for x, y in batches:
-            with rt.precision():
-                logits, balance = net(x, return_aux=True)
-                scores = logits.flatten(0, 1)
-                loss = F.cross_entropy(scores.float(), y.flatten(), ignore_index=-100,
-                                       reduction="sum")
-            # FSDP averages gradients across ranks. Weight by all supervised tokens.
-            rt.backward(loss * (rt.world / targets) + 0.01*balance/args.accumulate)
-            total += loss.detach()
-            del logits, scores, loss
+        with neftune_hook(net, neftune):
+            for x, y in batches:
+                with rt.precision():
+                    logits, balance = net(x, return_aux=True)
+                    scores = logits.flatten(0, 1)
+                    loss = F.cross_entropy(scores.float(), y.flatten(), ignore_index=-100,
+                                           reduction="sum")
+                # FSDP averages gradients across ranks. Weight by all supervised tokens.
+                rt.backward(loss * (rt.world / targets) + 0.01*balance/args.accumulate)
+                total += loss.detach()
+                del logits, scores, loss
         try:
             norm = rt.step(net, opt)
         except FloatingPointError as exc:
@@ -164,6 +232,8 @@ def main():
         p.add_argument("--"+key.replace("_", "-"), type=int, default=default)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--neftune", type=float, default=0.0, help="NEFTune embedding noise alpha (e.g. 5.0)")
+    p.add_argument("--pack", action="store_true", help="Pack short dialogues into dense context bins")
     args = p.parse_args()
     if (min(args.steps, args.batch, args.accumulate, args.interval, args.eval_examples) < 1
             or not 0 <= args.warmup < args.steps or not 0 < args.lr < 1):

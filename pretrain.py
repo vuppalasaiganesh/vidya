@@ -16,15 +16,26 @@ from runtime import common, session, save, read_metadata, restore
 
 def rate(step, plan):
     warm, total = plan["warmup"], plan["steps"]
-    if step <= warm:
+    if warm > 0 and step <= warm:
         return plan["lr"] * step / warm
-    phase = (step - warm) / (total - warm)
+    span = max(1, total - warm)
+    if plan.get("schedule", "cosine") == "wsd":
+        decay_ratio = float(plan.get("decay_ratio", 0.2))
+        decay_steps = max(1, int(round(span * decay_ratio)))
+        decay_start = total - decay_steps
+        if step <= decay_start:
+            return float(plan["lr"])
+        d_phase = min(1.0, max(0.0, (step - decay_start) / float(decay_steps)))
+        return plan["lr"] * (0.55 + 0.45 * math.cos(math.pi * d_phase))
+    phase = (step - warm) / span
     return plan["lr"] * (0.55 + 0.45*math.cos(math.pi*phase))
 
 
 def train(args, rt, data):
     plan = {key: getattr(args, key) for key in
             ("seed", "steps", "warmup", "lr", "batch", "accumulate", "z_loss")}
+    if getattr(args, "schedule", "cosine") != "cosine":
+        plan["schedule"] = args.schedule
     plan["world"] = rt.world
     batch = args.batch * rt.world
     per_step = batch * args.accumulate
@@ -113,6 +124,8 @@ def main():
                               save_every=100, eval_every=100, eval_windows=32).items():
         p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--schedule", choices=["cosine", "wsd"], default="cosine",
+                   help="Learning-rate schedule: cosine or warmup-stable-decay (wsd)")
     p.add_argument("--z-loss", type=float, default=1e-4, help="Auxiliary log-partition penalty")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--stop-after-minutes", type=float, default=0,

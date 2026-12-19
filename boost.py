@@ -353,12 +353,14 @@ def code_block(text):
     return (text or "").strip()
 
 
-def solve_math(brain, question, samples=4, programs=2, event=None, temperature=0.7):
-    """Answer a maths question by majority vote over reasoning attempts and executed programs.
+def solve_math(brain, question, samples=4, programs=2, event=None, temperature=0.7, repair_programs=True):
+    """Answer a maths question by verified majority vote over reasoning attempts and executed programs.
 
-    Programs that run cleanly count 1.5 votes each because the computer did the
-    arithmetic. Returns dict(answer, agreement, text, votes, programs).
+    Cleanly executed programs count 1.5 votes; failed programs get one repair turn;
+    reasoning attempts with verified arithmetic errors are down-weighted.
+    Returns dict(answer, agreement, text, votes, programs).
     """
+    from verification import verify
     event = event or threading.Event()
     answers, weights, replies, ran = [], [], [], []
     for i in range(max(0, programs)):
@@ -370,6 +372,16 @@ def solve_math(brain, question, samples=4, programs=2, event=None, temperature=0
             output = compute(program)
         except ValueError as exc:
             output = f"Error: {exc}"
+        if repair_programs and output.startswith("Error:") and not event.is_set():
+            fix_prompt = (
+                f"{question}\n\nYour previous Python program failed with:\n{output}\n"
+                "Fix the Python program and print only the final value."
+            )
+            program = code_block(ask(brain, PROGRAM_SYSTEM, fix_prompt, temperature=0.2, event=event))
+            try:
+                output = compute(program)
+            except ValueError as exc:
+                output = f"Error: {exc}"
         ran.append(dict(program=program, output=output))
         lines = [l for l in output.splitlines() if l.strip()]
         ok = lines and not output.startswith(("Error", "Timed out", "(no output"))
@@ -381,7 +393,8 @@ def solve_math(brain, question, samples=4, programs=2, event=None, temperature=0
         reply = ask(brain, MATH_SYSTEM, question, temperature=0.2 if i == 0 else temperature, event=event)
         replies.append(reply)
         answers.append(final_answer(reply))
-        weights.append(1.0)
+        flagged = verify(reply, question=question).get("flagged", 0)
+        weights.append(0.25 if flagged > 0 else 1.0)
         agreeing = [a for a in answers if a is not None]
         if len(agreeing) >= 3 and len(set(agreeing)) == 1 and len(agreeing) == len(answers):
             break  # unanimous so far: save time

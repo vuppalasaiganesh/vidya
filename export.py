@@ -17,18 +17,34 @@ FORMAT = "vidya-weights-v1"
 MODES = ("fp16", "int8", "int4")
 
 
-def pack(weight, mode, *, tile_elements=8_388_608):
+def pack(weight, mode, *, tile_elements=8_388_608, optimize=False, importance=None):
     # Bound temporary FP32 quantization buffers even for wide output matrices.
     if weight.ndim == 2 and mode in ("int4", "int8") and weight.numel() > tile_elements:
         if weight.size(1) % 64 or tile_elements < 64:
             raise ValueError("Expected group-64 aligned weights and a positive tile budget")
-        tile = tile_elements // 64 * 64
-        rows = weight.numel() // 64
+        cols = weight.size(1)
+        rows_total = weight.numel() // 64
         bits = 4 if mode == "int4" else 8
-        codes = torch.empty((rows, bits*8), dtype=torch.uint8 if bits==4 else torch.int8, device=weight.device)
-        scales = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+        codes = torch.empty((rows_total, bits*8), dtype=torch.uint8 if bits==4 else torch.int8, device=weight.device)
+        scales = torch.empty((rows_total, 1), dtype=torch.float32, device=weight.device)
+        if cols <= tile_elements:
+            r_step = max(1, tile_elements // cols)
+            for r0 in range(0, weight.size(0), r_step):
+                r1 = min(weight.size(0), r0 + r_step)
+                imp = importance if (importance is None or importance.ndim == 1) else importance[r0:r1]
+                part = pack(weight[r0:r1], mode, tile_elements=r_step * cols, optimize=optimize, importance=imp)
+                g0, g1 = r0 * (cols // 64), r1 * (cols // 64)
+                codes[g0:g1].copy_(part["codes"])
+                scales[g0:g1].copy_(part["scales"])
+            return dict(codes=codes, scales=scales)
+        tile = tile_elements // 64 * 64
+        flat_imp = None
+        if importance is not None:
+            flat_imp = (importance.expand_as(weight) if importance.ndim == 1 else importance).reshape(-1)
         for start in range(0, weight.numel(), tile):
-            part = pack(weight.reshape(-1)[start:start+tile].reshape(-1,64), mode, tile_elements=tile)
+            imp = flat_imp[start:start+tile].reshape(-1, 64) if flat_imp is not None else None
+            part = pack(weight.reshape(-1)[start:start+tile].reshape(-1, 64), mode,
+                        tile_elements=tile, optimize=optimize, importance=imp)
             span = slice(start//64, start//64 + part["codes"].size(0))
             codes[span].copy_(part["codes"])
             scales[span].copy_(part["scales"])
@@ -47,8 +63,37 @@ def pack(weight, mode, *, tile_elements=8_388_608):
     if weight.shape[-1] % 64:
         raise ValueError("Matrix width must be divisible by 64")
     groups = weight.float().reshape(-1, 64)
-    scale = groups.abs().amax(1, keepdim=True).clamp_min(1e-12) / bound
-    q = (groups / scale).round_().clamp_(-bound, bound).to(torch.int8)
+    if optimize:
+        lo, hi = (-8, 7) if bits == 4 else (-127, 127)
+        pos_scale = groups.amax(1, keepdim=True).clamp_min(0.0) / float(hi)
+        neg_scale = (-groups.amin(1, keepdim=True)).clamp_min(0.0) / float(-lo)
+        base = torch.maximum(pos_scale, neg_scale).clamp_min(1e-12)
+        if importance is not None:
+            imp = importance.to(device=groups.device, dtype=torch.float32)
+            if imp.ndim == 1:
+                imp = imp.view(1, -1).expand(weight.shape).reshape(-1, 64)
+            else:
+                imp = imp.reshape(-1, 64)
+            w_imp = imp.clamp_min(1e-6)
+        else:
+            w_imp = None
+        best_scale = base.clone()
+        best_err = torch.full((groups.size(0), 1), float("inf"), device=groups.device, dtype=torch.float32)
+        for alpha in torch.linspace(0.72, 1.0, 17, device=groups.device, dtype=torch.float32):
+            cand = (base * alpha).clamp_min(1e-12)
+            q_cand = (groups / cand).round().clamp(lo, hi)
+            diff2 = (q_cand * cand - groups).square()
+            if w_imp is not None:
+                diff2 = diff2 * w_imp
+            err = diff2.sum(1, keepdim=True)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_scale = torch.where(better, cand, best_scale)
+        scale = best_scale
+        q = (groups / scale).round_().clamp_(lo, hi).to(torch.int8)
+    else:
+        scale = groups.abs().amax(1, keepdim=True).clamp_min(1e-12) / bound
+        q = (groups / scale).round_().clamp_(-bound, bound).to(torch.int8)
     if bits == 4:
         u = (q + 8).to(torch.uint8)
         q = u[:, 0::2] | (u[:, 1::2] << 4)
@@ -81,7 +126,7 @@ class Source:
 
 
 @torch.no_grad()
-def export(checkpoint, root, out, mode):
+def export(checkpoint, root, out, mode, *, optimize=False):
     data = Source(root)
     meta = read_metadata(checkpoint, data)
     if out.exists():
@@ -98,7 +143,7 @@ def export(checkpoint, root, out, mode):
         state = {"model": {name: tensor}}
         dcp.load(state, checkpoint_id=checkpoint)
         path = stage / f"weight-{i:04d}.safetensors"
-        save_file(pack(state["model"][name], mode), str(path))
+        save_file(pack(state["model"][name], mode, optimize=optimize), str(path))
         index[name] = dict(file=path.name, shape=list(spec.shape), sha256=digest(path))
         print(f"{i+1}/{len(shapes)} {name}", flush=True)
         del tensor, state
@@ -143,5 +188,6 @@ if __name__ == "__main__":
     for key in ("checkpoint", "data", "out"):
         p.add_argument("--"+key, type=Path, required=True)
     p.add_argument("--precision", choices=MODES, required=True)
+    p.add_argument("--optimize-scales", action="store_true", help="Search group-64 scales for minimum MSE")
     args = p.parse_args()
-    export(args.checkpoint, args.data, args.out, args.precision)
+    export(args.checkpoint, args.data, args.out, args.precision, optimize=args.optimize_scales)
