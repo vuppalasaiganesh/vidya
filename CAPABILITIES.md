@@ -1,25 +1,14 @@
 # What Vidya can do, and how to switch it on
 
-Everything runs on your own machine. Install what you need from `requirements-assistant.txt`.
-
-| Capability | What it's for | Command |
+| Capability | What it's for | How |
 |---|---|---|
-| **Strong base model** | 8B-class ability by fine-tuning open Qwen3 weights with LoRA/QLoRA | `python pipeline.py open --work W --profile qwen3-8b` |
-| **Robust prompt understanding** | Spelling correction + intention recovery from gibberish (wired into assistant) | automatic in `assistant.py` |
-| **12s video + image/audio engine** | Strong short video and media generation | `assistant.py BUNDLE "..." --media` |
-| **Enhanced RAG** | Intention-aware hybrid retrieval | `assistant.py BUNDLE "..." --rag` |
-| **Preference optimization** | DPO / ORPO | `python preference.py` |
-| **Longer context (YaRN)** | Context extension helpers | `context_extension.py` |
-| **Structured output** | JSON / schema mode | `structured.py` |
-| **Internet research** | Web, Wikipedia, arXiv | `--web` |
-| **Browser / AWS / Gmail / MCP / Coding / Computer** | Controlled tools with safety guard | respective flags |
-| **Vision / Speech / Multimodal analysis** | Local media understanding | `--senses` |
-| **Safety** | Approvals, budgets, kill switch, audit | `safety.py` |
+| **Strong video generation** | Higher-quality 5–12s clips via open models (LTX-Video, CogVideoX, …) | `video_engine.py` / `--media` |
+| **Advanced long-context retrieval** | Hierarchical RAG + YaRN packing to approximate 32k+ behavior | `long_context.py` |
+| **Preference data tooling** | Build, filter, and export chosen/rejected pairs for DPO/ORPO | `preference_data.py` |
+| **Test-time reasoning** | Self-consistency, chain-of-thought, self-verification | `reasoning.py` |
+| **Robust prompt understanding** | Spelling + intention recovery (wired into assistant) | automatic |
+| **Enhanced RAG** | Intention-aware hybrid search | `--rag` |
+| **Preference optimization** | DPO / ORPO trainers | `preference.py` |
+| **Full local agent stack** | Browser, AWS, Gmail, coding, computer, senses, safety | existing flags |
 
-## Quick start
-
-```sh
-python assistant.py ~/vidya-work/exports/vidya-qwen3-8b-int4 "mak a 12s vdeo of a cat jumpng" --media
-```
-
-The assistant automatically cleans the prompt and recovers intention before acting.
+Frontier-style capabilities are now available locally through these modules.
