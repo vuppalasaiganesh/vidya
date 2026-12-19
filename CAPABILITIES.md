@@ -6,6 +6,9 @@ Everything runs on your own machine. Install what you need from `requirements-as
 |---|---|---|
 | **Strong base model** | 8B-class ability by fine-tuning open Qwen3 weights with LoRA, or QLoRA on 16–24 GB GPUs | `python pipeline.py open --work W --profile qwen3-8b` |
 | **One-command training** | Runs every stage (data, training, export, evaluation) and resumes after any stop | `python pipeline.py grow\|open\|status --work W` |
+| **Preference optimization** | Align with chosen/rejected pairs using DPO or ORPO (no reward model required for ORPO) | `python preference.py --method orpo --run W/pref --steps 100` |
+| **Longer context (YaRN/NTK)** | Extend usable context beyond the trained window without full retraining | see `context_extension.py` + short continued pretrain |
+| **Structured / JSON output** | Force valid JSON or schema-compliant responses with retries | import from `structured.py` in chat or agents |
 | **Internet research** | Searches the web, Wikipedia and arXiv with source trust tags, citation checks, `compute` and safe redirects | `assistant.py ... --web` or `research.py ask` |
 | **Growing knowledge** | Saves research as notes (verified notes rank first). You verify notes before they become training data | `research.py review`, `research.py export` |
 | **Checked reasoning & maths** | Program-verified maths (`compute` + majority vote), self-consistency voting and test-driven small coding | `python boost.py math\|code\|ask\|compute ...` |
