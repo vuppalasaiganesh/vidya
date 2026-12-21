@@ -28,6 +28,16 @@ class ChatChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompt_ids([dict(role="user", content="<eos>")], tok)
 
+    def test_every_end_marker_stops(self):
+        """Qwen imports keep <|im_end|> scoring like <eos>; both must end a reply."""
+        from tokenizers import Tokenizer, models
+        from dialogue import end_ids
+        tok = Tokenizer(models.WordLevel({"a": 0, "<|im_end|>": 1, "<eos>": 2}, unk_token="a"))
+        self.assertEqual(end_ids(tok), {1, 2})
+        engine = Engine.__new__(Engine)
+        engine.eos, engine.stops = 2, {1, 2}
+        self.assertAlmostEqual(engine.token_confidence(torch.tensor([0.0, 5.0, 5.0])), 1.0, places=2)
+
     def test_native_wide_output(self):
         """Qwen vocabularies (151,670 and 248,320 rows) exceed 65,536 output rows."""
         kernel = Kernel(2)

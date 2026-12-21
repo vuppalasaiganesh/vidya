@@ -129,6 +129,8 @@ class Scorer:
         self.torch, self.net, self.tok = torch, net.eval(), tok
         self.context, self.device = context, device
         self.eos = tok.token_to_id("<eos>")
+        from dialogue import end_ids
+        self.stops = end_ids(tok)
 
     def encode(self, text):
         return self.tok.encode(text).ids
@@ -151,7 +153,7 @@ class Scorer:
             with torch.no_grad():
                 logits = self.net(torch.tensor([window], device=self.device), last_only=True)[0, -1]
             token = int(logits.argmax())
-            if token == self.eos:
+            if token in self.stops:
                 break
             out.append(token)
             if stops and len(out) % 4 == 0:
