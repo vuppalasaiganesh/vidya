@@ -35,7 +35,7 @@ class Kernel:
         self.threads = threads
 
     def __call__(self, x, codes, scales, n, k, bits):
-        if (bits not in (4, 8) or k % 64 or not 0 < n <= 65536 or not 0 < k <= 65536
+        if (bits not in (4, 8) or k % 64 or not 0 < n <= 1 << 18 or not 0 < k <= 65536
                 or codes.shape != (n*k//64, bits*8) or scales.shape != (n*k//64, 1)
                 or codes.dtype != (torch.uint8 if bits == 4 else torch.int8)
                 or x.dtype != torch.float32 or scales.dtype != torch.float32
