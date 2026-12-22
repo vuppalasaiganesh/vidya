@@ -53,7 +53,7 @@ def tool_choice(value, specs):
 
 def recent_turns(messages, engine):
     """Keep the original system turn and the largest recent suffix of complete text exchanges."""
-    from dialogue import turns, encode_turns
+    from dialogue import turns, encode_turns, reply_ids
     if not isinstance(messages, list) or not messages or any(
             not isinstance(m, dict) or set(m) != {"role", "content"} or m["role"] == "tool"
             for m in messages):
@@ -61,7 +61,7 @@ def recent_turns(messages, engine):
     segments = turns(messages, final="prompt")
     offset = int(segments[0][0] == "system")
     system = encode_turns(segments[:offset], engine.tok)[0]
-    tail = encode_turns(segments[-1:], engine.tok)[0] + engine.tok.encode("assistant\n").ids
+    tail = encode_turns(segments[-1:], engine.tok)[0] + reply_ids(engine.tok)
     room = engine.cfg.context - min(128, engine.cfg.context//4) - len(system) - len(tail)
     start = len(segments)-1
     blocks = []

@@ -78,12 +78,15 @@ class OpenWeightChecks(unittest.TestCase):
         self.assertLess((a - b).abs().max().item(), 0.05)  # bfloat16 storage
         self.assertGreater(len(list((tmp / "hf").glob("model-*.safetensors"))), 1)
         from transformers import PreTrainedTokenizerFast
-        from dialogue import encode_turns, turns
+        from dialogue import PLAIN, encode_turns, turns
         hf_tok = PreTrainedTokenizerFast.from_pretrained(tmp / "hf")
         convo = [dict(role="system", content="Be brief."), dict(role="user", content="hello there")]
         rendered = hf_tok.apply_chat_template(convo, add_generation_prompt=True, tokenize=False)
-        expected = "".join(f"{r}\n{t}<eos>" for r, t in turns(convo, final="prompt")) + "assistant\n"
+        expected = "".join(f"{r}\n{t}<eos>" for r, t in turns(convo, final="prompt")) + "assistant\n" + PLAIN
         self.assertEqual(rendered, expected)
+        history = convo + [dict(role="assistant", content="Hi!"), dict(role="user", content="And?")]
+        rendered = hf_tok.apply_chat_template(history, add_generation_prompt=True, tokenize=False)
+        self.assertIn("assistant\n" + PLAIN + "Hi!<eos>", rendered)  # plain answers carry the empty block
         # Preference tuning moves probability from the rejected reply to the chosen one.
         import preference as pf
         pair = dict(prompt="hello there", chosen="hi, how can I help?", rejected="there there hello")

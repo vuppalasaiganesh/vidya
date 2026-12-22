@@ -12,7 +12,30 @@ from model import Config, Vidya
 from test_workflows import ByteTokenizer
 
 
+class QwenLikeTokenizer(ByteTokenizer):
+    """Bytes, plus <think> and </think> as single tokens, like an imported Qwen-style base."""
+    SPECIAL = {"<eos>": 256, "<think>": 257, "</think>": 258}
+
+    def token_to_id(self, name):
+        return self.SPECIAL.get(name)
+
+
 class ChatChecks(unittest.TestCase):
+    def test_plain_answers_open_with_an_empty_think_block(self):
+        from dialogue import PLAIN, encode_turns, reply_ids, turns
+        qwen, own = QwenLikeTokenizer(), ByteTokenizer()
+        messages = [dict(role="user", content="Hi"), dict(role="assistant", content="Hello")]
+        ids, owners = encode_turns(turns(messages), qwen)
+        self.assertEqual(bytes(i for i, own_ in zip(ids, owners) if own_ and i < 256), (PLAIN + "Hello").encode())
+        thought = [dict(role="user", content="Hi"), dict(role="assistant", content="Hello", reasoning="Greet back.")]
+        ids, _ = encode_turns(turns(thought), qwen)
+        self.assertEqual(bytes(i for i in ids if i < 256).count(b"<think>"), 1)  # no second, empty block
+        self.assertEqual(prompt_ids(messages[:1], qwen)[-len(reply_ids(qwen)):], reply_ids(qwen))
+        self.assertTrue(bytes(reply_ids(qwen)).endswith(PLAIN.encode()))
+        self.assertTrue(bytes(reply_ids(qwen, think=True)).endswith(b"<think>\n"))
+        self.assertEqual(reply_ids(own), list(b"assistant\n"))  # Vidya's own tokenizers are unchanged
+        self.assertEqual(encode_turns(turns(messages), own)[0], [*b"user\nHi", 256, *b"assistant\nHello", 256])
+
     def test_template(self):
         tok = ByteTokenizer()
         messages = [{"role": "user", "content": "Hi"}]

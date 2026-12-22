@@ -561,9 +561,13 @@ def hf_parts(name, weight, cfg):
 
 # Plain-chat rendering of vidya-dialogue-v1 for other runtimes. Tool calling needs chat.py,
 # which renders tool definitions exactly as in training.
-CHAT_TEMPLATE = ("{%- for m in messages -%}{{ m['role'] }}\n{{ m['content'] | trim }}<eos>{%- endfor -%}"
-                 "{%- if add_generation_prompt %}assistant\n{% endif -%}")
-OLLAMA_TEMPLATE = ('{{- range .Messages }}{{ .Role }}\n{{ .Content }}<eos>{{ end }}assistant\n')
+# Plain answers open with an empty think block, as in training (dialogue.PLAIN).
+CHAT_TEMPLATE = ("{%- for m in messages -%}{{ m['role'] }}\n"
+                 "{% if m['role'] == 'assistant' and not (m['content'] | trim).startswith('<think>') %}"
+                 "<think>\n\n</think>\n\n{% endif %}{{ m['content'] | trim }}<eos>{%- endfor -%}"
+                 "{%- if add_generation_prompt %}assistant\n<think>\n\n</think>\n\n{% endif -%}")
+OLLAMA_TEMPLATE = ('{{- range .Messages }}{{ .Role }}\n{{ if eq .Role "assistant" }}<think>\n\n</think>\n\n{{ end }}'
+                   '{{ .Content }}<eos>{{ end }}assistant\n<think>\n\n</think>\n\n')
 
 
 @torch.no_grad()

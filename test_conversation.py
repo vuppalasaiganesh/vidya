@@ -9,7 +9,7 @@ from verification import verify
 
 class Tokenizer:
     def token_to_id(self, name):
-        return 256
+        return 256 if name == "<eos>" else None
 
     def encode(self, text):
         return SimpleNamespace(ids=list(text.encode()))
