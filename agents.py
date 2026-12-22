@@ -355,6 +355,9 @@ def run(brain, system, goal, tools, policy, event=None, steps=16, emit=None, his
     emit = emit or (lambda item: None)
     by_name = {t.name: t for t in tools}
     guarded = hasattr(policy, "note_untrusted")
+    if hasattr(policy, "note_user"):
+        for text in [goal] + [m.get("content") for m in history if isinstance(m, dict) and m.get("role") == "user"]:
+            policy.note_user(text if isinstance(text, str) else "")
     if guarded:
         from safety import redact
     else:

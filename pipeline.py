@@ -308,7 +308,7 @@ def main():
         s.add_argument("--chat", type=int, default=80000, help="Chat dialogues")
         s.add_argument("--traces", type=int, default=8000, help="Tool-use traces")
         s.add_argument("--reasoning", type=int, default=6000, help="Reasoning, math and research SFT dialogues")
-        s.add_argument("--safety", type=int, default=3000, help="Safety dialogues")
+        s.add_argument("--safety", type=int, default=6000, help="Safety dialogues")
     sub.choices["grow"].add_argument("--profile", choices=("small", "base"), default="base")
     sub.choices["grow"].add_argument("--tokens", type=float, default=6e9)
     sub.choices["open"].add_argument("--profile", choices=sorted(OPEN_REPOS), default="qwen3-8b")

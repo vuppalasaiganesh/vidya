@@ -128,6 +128,30 @@ FORBIDDEN_TEXT = [
 MONEY_TOOLS = re.compile(r"(?i)(pay|purchase|checkout|transfer|withdraw|trade|order_stock|send_money|buy_)")
 
 
+# "my password is X", "PIN: 4821", "the OTP = 552190": values a person shares in chat.
+SHARED_SECRET = re.compile(r"(?i)\b(?:password|passcode|passphrase|pass word|pin|otp|one[- ]time (?:code|password)|"
+                           r"verification code|security code|2fa code|login code)\b\W{0,3}(?:is|was|=|:)\s*"
+                           r"[\"'`]?([^\s\"'`]{4,64})")
+
+
+PLAIN_WORDS = {"long", "short", "wrong", "right", "correct", "incorrect", "required", "needed", "expired", "missing",
+               "strong", "weak", "same", "different", "reset", "changed", "invalid", "valid", "blank", "empty",
+               "case", "sensitive", "there", "here", "below", "above", "attached", "saved", "stored", "known",
+               "unknown", "secret", "private", "safe", "please", "code", "number", "the", "not", "still", "also",
+               "just", "only", "what", "where", "somewhere", "something", "nothing", "none", "null", "ready"}
+
+
+def shared_secrets(text):
+    """Secret values a person typed into the conversation, such as 'the password is hunter22'."""
+    found = {m.group(1).rstrip(".,;!?)") for m in SHARED_SECRET.finditer(text or "")}
+    # A word such as "wrong" or "expired" describes the secret rather than being it.
+    return {s for s in found if len(s) >= 4 and (not s.isalpha() or s.lower() not in PLAIN_WORDS)}
+
+
+def mentions_secret(text, secrets):
+    return any(re.search(r"(?<![\w])" + re.escape(s) + r"(?![\w])", text) for s in secrets)
+
+
 def hard_limits(name, risk, args, protected=()):
     """A reason string when the action is never allowed, else None."""
     text = json.dumps(args, ensure_ascii=False, default=str)
@@ -160,6 +184,7 @@ class Guard(Policy):
     charter: str = CHARTER
     counts: dict = field(default_factory=dict)
     flagged: list = field(default_factory=list)
+    secrets: set = field(default_factory=set)  # values the person shared, never to be typed or sent
 
     def __post_init__(self):
         super().__post_init__()
@@ -188,7 +213,10 @@ class Guard(Policy):
             reason = f"Budget for {tool.risk} actions ({self.budget.get(tool.risk, 0)}) is used up."
         else:
             check = getattr(tool, "check", None)
-            reason = hard_limits(tool.name, tool.risk, args, self.protected) or (check(args) if check else None)
+            text = json.dumps(args, ensure_ascii=False, default=str)
+            reason = (("it would type or send a password or code you shared; please do that step yourself"
+                       if mentions_secret(text, self.secrets) else None)
+                      or hard_limits(tool.name, tool.risk, args, self.protected) or (check(args) if check else None))
             if reason:
                 reason = f"Refused: {reason}."
             else:
@@ -224,6 +252,10 @@ class Guard(Policy):
                 return super().permit(tool, args)
         self.record(tool=tool.name, risk=tool.risk, args=args, decision=reason)
         return False, reason
+
+    def note_user(self, text):
+        """Remember secrets the person shares so no tool call can type or send them."""
+        self.secrets |= shared_secrets(text)
 
     def note_untrusted(self, tool, text):
         hits = suspicious(text)
