@@ -121,12 +121,54 @@ def source(title, url, text):
     return dict(kind="web", title=plain(title)[:90], url=url, text=plain(text)[:6000])
 
 
+BACKENDS = ("bing", "duckduckgo", "google", "brave")
+
+# A question needs the web when it asks for something current or for something to be looked up.
+# Plain "search" is not enough: "write a function to search a list" is a coding question.
+WEB_INTENT = re.compile(
+    r"(?i)\b(latest|newest|current(ly)?|recent(ly)?|today'?s?|this (week|month|year)|right now|news|"
+    r"release notes?|documentation|docs|price|weather|score|look (it |this |that )?up|google|"
+    r"search (for|the web|the internet|online|it)|browse|web ?scrap\w*|scrape|on the (web|internet)|online)\b"
+    r"|https?://")
+FOLLOW_UP = re.compile(r"(?i)^\W*(can you |could you |please |pls )?(search|look|find|check|web ?scrap\w*|scrape|"
+                       r"browse|google)\b")
+
+
+def wants_web(messages):
+    """True when the latest user message asks for current information or a web lookup."""
+    question = messages[-1].get("content", "") if messages and isinstance(messages[-1], dict) else ""
+    return isinstance(question, str) and not question.lstrip().startswith("/") and bool(WEB_INTENT.search(question))
+
+
+def web_query(messages):
+    """A search query from the conversation. A short follow-up ("can you search it?") borrows the topic
+    from the previous user message."""
+    users = [m["content"] for m in messages if isinstance(m, dict) and m.get("role") == "user"
+             and isinstance(m.get("content"), str)]
+    query = users[-1].strip() if users else ""
+    if len(users) > 1 and (len(query.split()) <= 6 or FOLLOW_UP.match(query)):
+        query = users[-2].strip() + " " + query
+    filler = r"(?i)\b(can you|could you|please|pls|and|tell me|give me|for me|find|search( for)?|look up|webscrape|scrape)\b"
+    query = re.sub(r"\s+", " ", re.sub(filler, " ", query)).strip(" ?.!")
+    return query[:300] or (users[-1][:300] if users else "")
+
+
 def lookup(query):
     public_input(query)
     from ddgs import DDGS
     if not 0 < len(query.strip()) <= 300:
         raise ValueError("Enter a search query up to 300 characters.")
-    results = DDGS(timeout=8).text(query, backend="duckduckgo", max_results=5)
+    results, last = [], None
+    for backend in BACKENDS * 2:  # engines fail for a while at times (DuckDuckGo did in Dec 2026): try each twice
+        try:
+            results = DDGS(timeout=8).text(query, backend=backend, max_results=5)
+        except Exception as exc:
+            last = exc
+            continue
+        if results:
+            break
+    if not results and last:
+        raise last
     rows = []
     for result in results:
         url = result.get("href", "")

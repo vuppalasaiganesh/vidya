@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import math
 import operator
+import re
 
 from inference import prompt_ids
 
@@ -132,6 +133,17 @@ def enrich(engine, library, messages, opts, event, online=False, base_ids=None, 
         from public_web import research
         rows = research(command, argument.strip(), event)
         return fit(engine, messages, rows, base_ids=base_ids, **template)
+    if online and not command.startswith("/"):
+        from public_web import research, wants_web, web_query
+        if wants_web(messages):
+            url = re.search(r"https?://\S+", question)
+            try:
+                rows = (research("/read", url.group(0).rstrip(").,"), event) if url
+                        else research("/research", web_query(messages), event))
+            except ValueError:
+                rows = []  # no readable results: answer without them rather than fail the chat
+            # With no results, say the search found nothing rather than that there is no internet.
+            return fit(engine, messages, rows, uncertain=not rows, base_ids=base_ids, **template)
     if command in ("/calc", "/compute", "/time", "/search"):
         if command == "/search" and not docs:
             raise ValueError("Enable Documents for /search.")
@@ -206,6 +218,8 @@ def fit(engine, messages, rows, uncertain=False, base_ids=None, **template):
             continue
         row = dict(row, title=title, text=text)
         label = f"[{len(accepted)+1}] {title}"
+        if row["kind"] == "web" and str(row.get("url", "")).startswith("https://"):
+            label += f" <{row['url'][:200]}>"  # so the answer can give the link
         if row["kind"] == "document":
             label += f" (page {row['page']}, part {row['part']})" if "page" in row else f" (part {row['part']})"
         sizes = (len(row["text"]),) if row["kind"] == "correction" else (480, 240, 120, 60)
