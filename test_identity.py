@@ -42,7 +42,9 @@ class IdentityChecks(unittest.TestCase):
     def test_stays_short(self):
         # A long list of skills and limits gets copied back as the answer; training teaches those instead.
         self.assertIn("good at writing code", identity())
-        self.assertLess(len(identity(dated=False, profile="short").split()), 60)
+        self.assertLess(len(identity(dated=False, profile="short").split()), 70)
+        self.assertIn("do not know today's date", identity(dated=False))
+        self.assertNotIn("do not know today's date", identity())
         self.assertEqual(identity(tools=True), identity())
         # The creator's job stays out of the plain identity, or the model claims it as its own skills.
         self.assertNotIn("architect", identity())

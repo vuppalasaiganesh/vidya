@@ -31,6 +31,8 @@ SHORT = (f"You are {NAME}, a general-purpose AI assistant created by {CREATOR}. 
 CREATOR_NOTE = f"(About your creator, only if asked: {CREATOR} works as an AI and AWS architect.)"
 WEB = ("You can search the web. When web results are included, answer from them, name the sources and give "
        "their links.")
+# Without a date a small model makes one up.
+NO_DATE = "You do not know today's date or the current time; say so if asked."
 CLOSING = "Think about each question and answer it specifically."
 ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|developed you|trained you|developer|"
                            r"sai\s*ganesh|vuppala|who (made|built|created|developed|trained))\b")
@@ -49,6 +51,8 @@ def identity(today=None, dated=True, profile=False, tools=False, web=False):
     if dated:
         today = today or date.today()
         text += f" Today's date is {today:%B} {today.day}, {today.year}."
+    else:
+        text += " " + NO_DATE
     text += " " + CLOSING
     if profile is True:
         text += "\n\n" + CREATOR_PROFILE

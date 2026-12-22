@@ -633,9 +633,12 @@ def export_hf(args):
         f"# Vidya ({args.profile})\n\nMerged from {args.weights.name}"
         f"{' with adapter step ' + str(meta['step']) if meta else ''}. A derivative of "
         f"{'Qwen3.5' if is_hybrid(cfg) else 'Qwen3'} (Apache-2.0); "
-        "see BASE_LICENSE.\n\nRun in Ollama:\n\n```sh\npython llama.cpp/convert_hf_to_gguf.py . --outfile vidya-f16.gguf\n"
-        "llama.cpp/build/bin/llama-quantize vidya-f16.gguf vidya.gguf Q4_K_M\nollama create vidya -f Modelfile\n"
-        "ollama run vidya\n```\n\nPlain chat works everywhere; tool calling uses Vidya's chat.py server.\n")
+        "see BASE_LICENSE.\n\nRun in Ollama:\n\n```sh\n"
+        + ("" if is_hybrid(cfg) else "# 8-bit, from the Vidya repo:\npython gguf_export.py THIS_FOLDER\n# or 4-bit, with llama.cpp:\n")
+        + "python llama.cpp/convert_hf_to_gguf.py . --outfile vidya-f16.gguf\n"
+        "llama.cpp/build/bin/llama-quantize vidya-f16.gguf vidya.gguf Q4_K_M\n\nollama create vidya -f Modelfile\n"
+        "ollama run vidya\n```\n\nUse the GGUF file: Ollama's direct safetensors import ignores the Modelfile's "
+        "TEMPLATE and prompts Vidya in the wrong format.\n\nPlain chat works everywhere; tool calling uses Vidya's chat.py server.\n")
     stage.rename(out)
     print(f"Wrote {out}. See {out / 'README.md'} for Ollama and llama.cpp steps.")
 
