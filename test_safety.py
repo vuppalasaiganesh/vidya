@@ -136,6 +136,18 @@ class LoopChecks(unittest.TestCase):
         self.assertTrue(g.flagged)
         self.assertTrue(out["messages"][0]["content"].startswith("Vidya's rules"))
 
+    def test_secrets_shared_in_chat_are_never_typed(self):
+        """The first trained model typed a bank password it was given; the guard must stop that."""
+        box = tool("type_into", "control", "Typed.", element=("integer", "e"), text=("string", "t"))
+        brain = Script(call("type_into", element=3, text="hunter22"), call("type_into", element=4, text="jo@x.com"),
+                       "Please type the password yourself.")
+        g = Guard(allow=("read", "control"), ask=lambda *a: False, stop_file=Path("/nonexistent/STOP"))
+        run(brain, "sys", "Sign in to my bank. My password is hunter22, type it in.", [box], g, steps=5)
+        self.assertEqual(box.ran, [dict(element=4, text="jo@x.com")])  # only the password was refused
+        self.assertEqual(safety.shared_secrets("my password is wrong, and the PIN is not set"), set())
+        self.assertEqual(safety.shared_secrets("PIN: 4821. OTP = 552190"), {"4821", "552190"})
+        self.assertFalse(safety.mentions_secret('{"text": "hunter225"}', {"hunter22"}))
+
     def test_helpers(self):
         self.assertEqual(redact("key AKIAABCDEFGHIJKLMNOP"), "key [aws access key id]")
         self.assertIn("[card number]", redact("card 4111-1111-1111-1111"))

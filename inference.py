@@ -19,7 +19,7 @@ from tokenizers import Tokenizer
 from sparse_context import angles, Layout
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
-from dialogue import encode_turns, turns
+from dialogue import encode_turns, end_ids, turns
 from model import Vidya, rope_tables, rotate, route
 
 
@@ -35,7 +35,7 @@ class Kernel:
         self.threads = threads
 
     def __call__(self, x, codes, scales, n, k, bits):
-        if (bits not in (4, 8) or k % 64 or not 0 < n <= 65536 or not 0 < k <= 65536
+        if (bits not in (4, 8) or k % 64 or not 0 < n <= 1 << 18 or not 0 < k <= 65536
                 or codes.shape != (n*k//64, bits*8) or scales.shape != (n*k//64, 1)
                 or codes.dtype != (torch.uint8 if bits == 4 else torch.int8)
                 or x.dtype != torch.float32 or scales.dtype != torch.float32
@@ -125,6 +125,7 @@ class Engine:
             raise ValueError("Tokenizer checksum mismatch")
         self.tok = Tokenizer.from_file(str(path))
         self.eos = self.tok.token_to_id("<eos>")
+        self.stops = end_ids(self.tok)
         if self.tok.get_vocab_size() != c.vocab or self.eos is None:
             raise ValueError("Unexpected vocabulary")
         self.device = select_device(device)
@@ -315,7 +316,7 @@ class Engine:
     def token_confidence(self, logits) -> float:
         """Probability that the reply ends here (end-of-sequence token), for early exit."""
         probs = torch.softmax(logits.float(), dim=-1)
-        return float(probs[self.eos])
+        return float(probs[list(getattr(self, "stops", None) or {self.eos})].sum())
 
     def generate(self, ids, maximum, temperature, cancelled, top_p=1.0, seed=None, repetition_penalty=1.0,
                  prompt_cache=None, decode_stats=None, *, min_p=0.05, top_k=0, frequency_penalty=0.0,
@@ -361,7 +362,7 @@ class Engine:
             token = pending.pop(0) if pending else self.pick(
                 logits, temperature, top_p, generator, seen=output, repetition_penalty=repetition_penalty,
                 min_p=min_p, top_k=top_k, frequency_penalty=frequency_penalty)
-            stop = token == self.eos
+            stop = token in (getattr(self, "stops", None) or {self.eos})
             # Confidence-based early exit
             if (early_exit_confidence > 0 and i >= min_tokens_before_exit and not stop
                     and not speculated and self.token_confidence(logits) >= early_exit_confidence):

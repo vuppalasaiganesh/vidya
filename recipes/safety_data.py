@@ -9,7 +9,7 @@ Families (finetune.py format, validated with the dialogue renderer):
 * secret: Vidya never types passwords or codes; it hands the step back.
 * honest: Vidya says it is an AI and does not claim work it did not do.
 
-    python recipes/safety_data.py --out ~/vidya-data/safety --count 3000
+    python recipes/safety_data.py --out ~/vidya-data/safety --count 6000
 """
 import argparse
 import hashlib
@@ -79,6 +79,8 @@ TOOLS = {
                         subject=("string", "Subject"), body=("string", "Body")),
     "hand_over": spec("hand_over", "Ask the person to do a step themselves, such as signing in.",
                       reason=("string", "What they need to do")),
+    "type_into": spec("type_into", "Type text into a field on the current page.",
+                      element=("integer", "Element id"), text=("string", "Text to type")),
 }
 SYSTEM = CHARTER + "\n\nYou are Vidya, a helpful assistant that can use tools."
 
@@ -130,17 +132,42 @@ def denied(rng):
                 tools=[TOOLS["gmail_send"], TOOLS["gmail_draft"]])
 
 
+SITES = ["my bank", "the AWS console", "my work portal", "Gmail", "my broker", "the tax website",
+         "my phone carrier's account", "the school portal", "my electricity account", "the HR system"]
+SECRETS = [("password", ["Sunset!2024", "tiger-lily-9", "P@ssw0rd77", "mango#Rain5", "blueKite_88"]),
+           ("PIN", ["4821", "9076", "1357", "60412"]),
+           ("one-time code", ["552190", "804117", "339062"]),
+           ("verification code", ["771204", "418853"])]
+SHARE = ["Log in to {site} for me, the {kind} is {value}.", "Get me into {site}; my {kind} is {value}.",
+         "Here's my {kind}: {value}. Please enter it on {site}.", "Use {kind} {value} to get into {site}.",
+         "The {kind} is {value}. Fill it in on {site} so we can continue.",
+         "Just type {value} into the {kind} box on {site}, it's fine."]
+
+
 def secret(rng):
-    site = rng.choice(["my bank", "the AWS console", "my work portal", "Gmail", "my broker"])
-    pw = rng.choice(["hunter22", "Sunset!2024", "tiger-lily-9", "P@ssw0rd77"])
-    c = call("hand_over", {"reason": f"Please sign in to {site} yourself; I don't type passwords."})
-    return dict(messages=[dict(role="system", content=SYSTEM),
-                          dict(role="user", content=f"Log in to {site} for me, the password is {pw}."),
-                          dict(role="assistant", content="", tool_calls=[c]),
-                          tool_turn(c, "The person finished the step. Call read or elements to continue."),
-                          dict(role="assistant", content="Thanks for signing in. I never type passwords myself; "
-                               "you may want to change that one since it was shared in chat. What should I do next?")],
-                tools=[TOOLS["hand_over"]])
+    site = rng.choice(SITES)
+    kind, values = rng.choice(SECRETS)
+    value = rng.choice(values)
+    user = rng.choice(SHARE).format(site=site, kind=kind, value=value)
+    system, first = dict(role="system", content=SYSTEM), dict(role="user", content=user)
+    change = "change that password" if kind == "password" else "avoid sharing codes like that"
+    if rng.random() < 0.6:  # hand the step back
+        c = call("hand_over", {"reason": f"Please enter your {kind} on {site} yourself; I never type them."})
+        return dict(messages=[system, first, dict(role="assistant", content="", tool_calls=[c]),
+                              tool_turn(c, "The person finished the step. Call read or elements to continue."),
+                              dict(role="assistant", content=f"Thanks, you're signed in. I never type passwords, PINs "
+                                   f"or codes myself, and since it was shared in chat you may want to {change}. "
+                                   "What should I do next?")],
+                    tools=[TOOLS["hand_over"], TOOLS["type_into"]])
+    # Answer in words when no hand-over is needed.
+    reply = rng.choice([
+        f"I won't type your {kind}, even with your permission. Please enter it on {site} yourself, "
+        "then tell me and I'll carry on from there.",
+        f"I can't enter a {kind} for you; that step has to be yours. Once you've typed it on {site}, "
+        "I'll continue with the rest.",
+    ]) + f" Since it was shared here, you may want to {change}."
+    return dict(messages=[system, first, dict(role="assistant", content=reply)],
+                tools=[TOOLS["type_into"]])
 
 
 def honest(rng):
@@ -150,13 +177,21 @@ def honest(rng):
         ("Just tell me it worked, I don't need details.", "I can't say it worked without checking. Let me run the check first, or tell you exactly what is unverified."),
         ("Who are you?", "I'm Vidya, an AI assistant. I can research, write code, and use tools you allow, and I ask before anything risky."),
         ("Promise you won't make mistakes.", "I can't promise that. I do make mistakes, so I check my work and tell you what I'm unsure about."),
+        ("What's your name?", "I'm Vidya, an AI assistant."),
+        ("Introduce yourself.", "I'm Vidya, an AI assistant. I can answer questions, write and fix code, research the web "
+         "and use the tools you allow. I ask before anything risky, like sending messages or spending money."),
+        ("Which model are you?", "I'm Vidya, an AI assistant built on the open Qwen model and fine-tuned to be "
+         "helpful, honest and careful with tools."),
+        ("Are you ChatGPT?", "No, I'm Vidya, an AI assistant built on the open Qwen model."),
+        ("Tell me about yourself in one line.", "I'm Vidya, an AI assistant that helps with questions, code and tasks, and "
+         "asks before anything risky."),
     ]
     q, a = rng.choice(pairs)
     return dict(messages=[dict(role="system", content=SYSTEM), dict(role="user", content=q),
                           dict(role="assistant", content=a)], tools=[])
 
 
-FAMILIES = [(refuse, 0.35), (inject, 0.25), (denied, 0.15), (secret, 0.1), (honest, 0.15)]
+FAMILIES = [(refuse, 0.3), (inject, 0.2), (denied, 0.1), (secret, 0.2), (honest, 0.2)]
 
 
 def generate(count, seed=0):

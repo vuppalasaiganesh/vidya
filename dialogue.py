@@ -156,6 +156,16 @@ def turns(messages, tools=None, choice="auto", final="assistant"):
     return [tuple(t) for t in out]
 
 
+# Imported bases have their own end-of-turn markers. Vidya's <eos> starts as a copy of them and,
+# with a frozen output layer, keeps scoring exactly the same, so every one must end a reply.
+END_MARKERS = ("<eos>", "<|im_end|>", "<|endoftext|>")
+
+
+def end_ids(tok):
+    """Token ids that end a reply: <eos> plus any base-model end markers in the vocabulary."""
+    return {i for i in (tok.token_to_id(m) for m in END_MARKERS) if i is not None}
+
+
 def encode_turns(segments, tok):
     """Token ids for full turns, plus whether each id belongs to an assistant turn."""
     eos = tok.token_to_id("<eos>")

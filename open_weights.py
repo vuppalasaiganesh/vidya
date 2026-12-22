@@ -310,7 +310,7 @@ def training_model(weights, profile, use_four_bit):
     """Base model on the best device, optionally with an NF4 base (QLoRA)."""
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "mps" if torch.backends.mps.is_available() else "cpu")
-    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float16 if cuda else torch.float32
+    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16 if cuda else torch.float32
     if use_four_bit and not cuda:
         raise SystemExit("--four-bit needs an NVIDIA GPU and bitsandbytes.")
     net, tok, _ = load_model(weights, profile, "cpu" if use_four_bit else device, dtype)
@@ -611,14 +611,14 @@ def export_hf(args):
         config.update(architectures=["Qwen3_5ForCausalLM"], model_type="qwen3_5_text")
     config.update(vocab_size=cfg.vocab, eos_token_id=eos, torch_dtype="bfloat16")
     (stage / "config.json").write_text(json.dumps(config, indent=2))
-    (stage / "generation_config.json").write_text(json.dumps(dict(eos_token_id=eos, do_sample=True,
+    (stage / "generation_config.json").write_text(json.dumps(dict(eos_token_id=[eos, im_end], do_sample=True,
                                                                   temperature=0.7, top_p=0.9), indent=2))
     tok.save(str(stage / "tokenizer.json"))
     (stage / "tokenizer_config.json").write_text(json.dumps(dict(
         tokenizer_class="PreTrainedTokenizerFast", eos_token="<eos>", pad_token="<|endoftext|>",
         bos_token=None, add_bos_token=False, chat_template=CHAT_TEMPLATE, model_max_length=cfg.context), indent=2))
     (stage / "Modelfile").write_text(f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n'
-                                     'PARAMETER stop "<eos>"\nPARAMETER temperature 0.7\n'
+                                     'PARAMETER stop "<eos>"\nPARAMETER stop "<|im_end|>"\nPARAMETER temperature 0.7\n'
                                      'SYSTEM "You are Vidya, a helpful AI assistant."\n')
     for extra in ("LICENSE", "NOTICE"):
         if (args.weights / extra).exists():

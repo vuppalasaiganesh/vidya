@@ -45,7 +45,7 @@ def prepare(folder):
 def loss(net, data, rng):
     starts = torch.randint(len(data)-C.context, (4, 1), generator=rng)
     ids = data[starts + torch.arange(C.context+1)].long().cuda()
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported(including_emulation=False)):
         logits = net(ids[:, :-1])
         return F.cross_entropy(logits.flatten(0, 1), ids[:, 1:].reshape(-1))
 
