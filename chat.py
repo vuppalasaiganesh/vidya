@@ -24,6 +24,7 @@ from adaptive import MODES, refine, request_cache
 from safety import STOP_FILE, has_secret, redact, suspicious
 from documents import pdf_pages
 from identity import with_identity
+from public_web import wants_web
 from knowledge import Library
 from local_media import LocalMedia
 from local_tools import enrich, options
@@ -98,7 +99,7 @@ def request_args(body, engine, trim=False, *, smart=False, pins=None):
     if body.get("n", 1) != 1:
         raise ValueError("Only n=1 is supported.")
     if isinstance(body.get("messages"), list) and body["messages"] and engine.cfg.context >= 1024:
-        body["messages"] = with_identity(body["messages"], tools=bool(body.get("tools")))  # who Vidya is, and today's date (not tiny pilots)
+        body["messages"] = with_identity(body["messages"], tools=bool(body.get("tools")), web=getattr(engine, "web", False))  # who Vidya is, and today's date (not tiny pilots)
     for penalty in ("frequency_penalty", "presence_penalty"):
         if body.get(penalty, 0) != 0:
             raise ValueError(f"{penalty} is not supported; use 0.")
@@ -687,7 +688,8 @@ class Handler(BaseHTTPRequestHandler):
                 direct_count = len(self.server.engine.tok.encode(direct).ids)
                 if direct_count > limit:
                     raise ValueError("Increase the answer budget for the complete proof result")
-            elif not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")):
+            elif not scoped and question and (explicit or any(v for k, v in local.items() if k != "audit")
+                                               or (self.server.online and wants_web(body["messages"]))):
                 ids, evidence = enrich(self.server.engine, self.server.library,
                                        body["messages"], local, event, self.server.online, base_ids=ids,
                                        allow_compute=getattr(self.server, "compute", False),
@@ -899,7 +901,7 @@ if __name__ == "__main__":
         server.project = project
         server.scoped_keys = args.scoped_keys
         server.api_key = args.api_key
-        server.online = args.web
+        server.online = engine.web = args.web  # engine.web tells the identity that search results may come
         server.artist = Artist(args.art_model, engine.device)
         server.media = media
         server.library = Library(args.storage, engine if args.semantic else None)

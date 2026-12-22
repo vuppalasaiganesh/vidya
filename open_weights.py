@@ -624,7 +624,7 @@ def export_hf(args):
         bos_token=None, add_bos_token=False, chat_template=CHAT_TEMPLATE, model_max_length=cfg.context), indent=2))
     (stage / "Modelfile").write_text(f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n'
                                      'PARAMETER stop "<eos>"\nPARAMETER stop "<|im_end|>"\nPARAMETER stop "<|endoftext|>"\n'
-                                     'PARAMETER temperature 0.7\nPARAMETER top_p 0.8\nPARAMETER top_k 20\n'
+                                     'PARAMETER temperature 0.7\nPARAMETER top_p 0.8\nPARAMETER top_k 20\nPARAMETER repeat_penalty 1.1\n'
                                      f'SYSTEM """{identity(dated=False, profile="short")}"""\n')
     for extra in ("LICENSE", "NOTICE"):
         if (args.weights / extra).exists():

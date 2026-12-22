@@ -25,26 +25,36 @@ CREATOR_PROFILE = (
 # Kept short on purpose: a 1.7B model given a long list of skills and limits copies it back as the answer
 # to anything it is unsure of, and misreads negations ("cannot run code" came back as "I can run code").
 # What Vidya can do is taught by training examples instead.
-SHORT = (f"You are {NAME}, an AI assistant created by {CREATOR}, an AI and AWS architect. You are good at writing "
-         "code.")
+SHORT = (f"You are {NAME}, a general-purpose AI assistant created by {CREATOR}. You help with any topic and you are "
+         "especially good at writing code.")
+# Set apart, so the model does not take its creator's job as its own skills ("guidance on AI and AWS").
+CREATOR_NOTE = f"(About your creator, only if asked: {CREATOR} works as an AI and AWS architect.)"
+WEB = ("You can search the web. When web results are included, answer from them, name the sources and give "
+       "their links.")
 CLOSING = "Think about each question and answer it specifically."
 ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|developed you|trained you|developer|"
                            r"sai\s*ganesh|vuppala|who (made|built|created|developed|trained))\b")
 
 
-def identity(today=None, dated=True, profile=False, tools=False):
+def identity(today=None, dated=True, profile=False, tools=False, web=False):
     """The identity system text; dated=False for places that cannot update the date (an Ollama Modelfile).
 
     The creator's full profile is added only when asked for (profile=True): a small model given it on
-    every chat starts describing itself with the creator's career. tools is accepted for callers that
-    pass it; the text is the same either way."""
+    every chat starts describing itself with the creator's career. profile="short" adds a one-line note
+    for an Ollama Modelfile, which cannot add the profile only when asked. web says search results may
+    be included. tools is accepted for callers that pass it; the text is the same either way."""
     text = SHORT
+    if web:
+        text += " " + WEB
     if dated:
         today = today or date.today()
         text += f" Today's date is {today:%B} {today.day}, {today.year}."
+    text += " " + CLOSING
     if profile is True:
-        return f"{text}\n\n{CREATOR_PROFILE}\n\n{CLOSING}"
-    return f"{text} {CLOSING}"
+        text += "\n\n" + CREATOR_PROFILE
+    elif profile == "short":
+        text += "\n\n" + CREATOR_NOTE
+    return text
 
 
 def asks_about_creator(messages):
@@ -55,9 +65,9 @@ def asks_about_creator(messages):
     return False
 
 
-def with_identity(messages, today=None, tools=False):
+def with_identity(messages, today=None, tools=False, web=False):
     """Messages with the identity first, keeping any system message the caller sent after it."""
-    prompt = identity(today, profile=asks_about_creator(messages), tools=tools)
+    prompt = identity(today, profile=asks_about_creator(messages), tools=tools, web=web)
     if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
         first = messages[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(prompt):
