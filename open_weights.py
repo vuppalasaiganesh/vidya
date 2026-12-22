@@ -34,6 +34,7 @@ from torch.nn import functional as F
 from corpus import digest
 from model import OPEN, Vidya
 import hybrid
+from identity import identity
 
 TARGETS = ("qkv", "out", "up", "down")
 TEMPLATE = "vidya-dialogue-v1"
@@ -619,7 +620,7 @@ def export_hf(args):
         bos_token=None, add_bos_token=False, chat_template=CHAT_TEMPLATE, model_max_length=cfg.context), indent=2))
     (stage / "Modelfile").write_text(f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n'
                                      'PARAMETER stop "<eos>"\nPARAMETER stop "<|im_end|>"\nPARAMETER temperature 0.7\n'
-                                     'SYSTEM "You are Vidya, a helpful AI assistant."\n')
+                                     f'SYSTEM "{identity(dated=False)}"\n')
     for extra in ("LICENSE", "NOTICE"):
         if (args.weights / extra).exists():
             shutil.copy(args.weights / extra, stage / f"BASE_{extra}")
