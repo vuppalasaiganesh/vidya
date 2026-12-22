@@ -619,8 +619,9 @@ def export_hf(args):
         tokenizer_class="PreTrainedTokenizerFast", eos_token="<eos>", pad_token="<|endoftext|>",
         bos_token=None, add_bos_token=False, chat_template=CHAT_TEMPLATE, model_max_length=cfg.context), indent=2))
     (stage / "Modelfile").write_text(f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n'
-                                     'PARAMETER stop "<eos>"\nPARAMETER stop "<|im_end|>"\nPARAMETER temperature 0.7\n'
-                                     f'SYSTEM "{identity(dated=False, profile="short")}"\n')
+                                     'PARAMETER stop "<eos>"\nPARAMETER stop "<|im_end|>"\nPARAMETER stop "<|endoftext|>"\n'
+                                     'PARAMETER temperature 0.7\nPARAMETER top_p 0.8\nPARAMETER top_k 20\n'
+                                     f'SYSTEM """{identity(dated=False, profile="short")}"""\n')
     for extra in ("LICENSE", "NOTICE"):
         if (args.weights / extra).exists():
             shutil.copy(args.weights / extra, stage / f"BASE_{extra}")

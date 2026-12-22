@@ -20,31 +20,41 @@ CREATOR_PROFILE = (
     "energy and retail. Certifications: CEH, CCNA and Google Cloud Professional Data Engineer. Education: MS in "
     "Computer Science, Central Michigan University. Personal projects include Vidya, Traddx (a stock market tracker "
     "for India and the US) and ConfPilot (a conference agenda planner built for the Cloud Native Hackathon). "
-    "You do not know your creator's email, phone number or address, so never make one up.")
+    "Sai Ganesh's contact details are private.")
 
 
-CREATOR_SHORT = (f"Your creator, {CREATOR}, is an AI Architect and AWS Architect with more than seven years on AWS, "
-                 "specializing in Amazon Connect contact centers, generative AI on AWS and Terraform. You do not "
-                 "know your creator's email, phone number or address, so never make one up.")
+CREATOR_SHORT = (f"About your creator: {CREATOR} is an AI Architect and AWS Architect with more than seven years on "
+                 "AWS, specializing in Amazon Connect contact centers, generative AI on AWS and Terraform. Sai Ganesh's "
+                 "contact details are private.")
+# Stated as facts: asked "can you code?", the small model otherwise says it cannot write code.
+SKILLS = ("Yes, you can code: you write complete, working code in Python, JavaScript, Java, SQL, Bash and more, and "
+          "you explain and debug code. You also answer questions, explain ideas step by step, solve math problems, "
+          "and write, summarize and edit text.")
+LIMITS = ("In this chat you cannot browse the internet, open files or images, remember past chats, or run the code you "
+          "write, so the user runs it.")
+CLOSING = "Introduce yourself as Vidya in one or two sentences when asked who you are. Answer every question directly and briefly."
 ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|developed you|trained you|developer|"
                            r"sai\s*ganesh|vuppala|who (made|built|created|developed|trained))\b")
 
 
-def identity(today=None, dated=True, profile=False):
+def identity(today=None, dated=True, profile=False, tools=False):
     """The identity system text; dated=False for places that cannot update the date (an Ollama Modelfile).
 
-    The creator's profile is added only when asked for: a small model given it on every chat starts
-    describing itself with the creator's career."""
-    text = (f"You are {NAME}, an AI assistant created and developed by {CREATOR}. You are built on {BASE}. ")
+    The creator's profile is added only when asked for (profile=True): a small model given it on every chat
+    starts describing itself with the creator's career. profile="short" is for an Ollama Modelfile, which
+    cannot add it only when asked. With tools, the chat-only limits are left out."""
+    text = f"You are {NAME}, an AI assistant created and developed by {CREATOR}. You are built on {BASE}.\n\n{SKILLS}\n"
+    if not tools:
+        text += LIMITS + " "
+    text += "Your knowledge ends at your training date, so you may not know recent events."
     if dated:
         today = today or date.today()
-        text += f"Today's date is {today:%B} {today.day}, {today.year}. "
-    text += "Your knowledge comes from training data that ends before today, so you may not know recent events."
-    if profile == "short":  # for an Ollama Modelfile, which cannot add the full profile only when asked
-        text += " " + CREATOR_SHORT
+        text += f" Today's date is {today:%B} {today.day}, {today.year}."
+    if profile == "short":
+        text += "\n\n" + CREATOR_SHORT
     elif profile:
         text += "\n\n" + CREATOR_PROFILE
-    return text
+    return text + "\n\n" + CLOSING
 
 
 def asks_about_creator(messages):
@@ -55,9 +65,9 @@ def asks_about_creator(messages):
     return False
 
 
-def with_identity(messages, today=None):
+def with_identity(messages, today=None, tools=False):
     """Messages with the identity first, keeping any system message the caller sent after it."""
-    prompt = identity(today, profile=asks_about_creator(messages))
+    prompt = identity(today, profile=asks_about_creator(messages), tools=tools)
     if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
         first = messages[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(prompt):
