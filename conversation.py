@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter
 
-from dialogue import encode_turns, turns
+from dialogue import encode_turns, reply_ids, turns
 from grounding import normal, terms
 
 COMMON = set("can could please would should what why how when where tell me you my your our about more explain again this these those".split())
@@ -27,7 +27,7 @@ def select_context(messages, engine, pins, reserve):
             or len(set(pins)) != len(pins)):
         raise ValueError("Use up to 32 unique zero-based past exchange indices.")
     head = encode_turns(segments[:offset], engine.tok)[0]
-    tail = encode_turns(segments[-1:], engine.tok)[0] + engine.tok.encode("assistant\n").ids
+    tail = encode_turns(segments[-1:], engine.tok)[0] + reply_ids(engine.tok)
     available = engine.cfg.context - len(head) - len(tail)
     room = available - min(reserve, max(1, engine.cfg.context // 4))
     query = keywords(segments[-1][1])

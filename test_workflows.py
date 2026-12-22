@@ -18,7 +18,7 @@ from model import Config, Vidya
 
 class ByteTokenizer:
     def token_to_id(self, name):
-        return 256
+        return 256 if name == "<eos>" else None  # like Vidya's own tokenizers: no <think> token
 
     def encode(self, text):
         from types import SimpleNamespace

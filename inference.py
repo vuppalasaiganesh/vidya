@@ -19,7 +19,7 @@ from tokenizers import Tokenizer
 from sparse_context import angles, Layout
 from gpu_backend import AcceleratorMatrix, select_device
 from corpus import CONFIGS, digest
-from dialogue import encode_turns, end_ids, turns
+from dialogue import encode_turns, end_ids, turns, reply_ids
 from model import Vidya, rope_tables, rotate, route
 
 
@@ -81,10 +81,10 @@ class Matrix:
         return (rows.reshape(-1, self.k//64, 64).float()*scales.unsqueeze(-1)).reshape(-1, self.k)
 
 
-def prompt_ids(messages, tok, tools=None, choice="auto"):
+def prompt_ids(messages, tok, tools=None, choice="auto", think=False):
     """Render a request with the shared vidya-dialogue-v1 template, ready for the reply."""
     ids, _ = encode_turns(turns(messages, tools, choice, final="prompt"), tok)
-    return ids + tok.encode("assistant\n").ids
+    return ids + reply_ids(tok, think)
 
 
 class PromptCache:

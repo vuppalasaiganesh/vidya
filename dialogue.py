@@ -1,5 +1,8 @@
 """vidya-dialogue-v1 rendering shared by instruction tuning and inference.
 
+For Qwen-style bases (a <think> token in the vocabulary) a plain assistant answer opens with an
+empty think block; Vidya's own tokenizers are unchanged.
+
 Each turn is `role\\n` + text + `<eos>`. Function calling adds two things
 without changing plain conversations:
 
@@ -166,12 +169,36 @@ def end_ids(tok):
     return {i for i in (tok.token_to_id(m) for m in END_MARKERS) if i is not None}
 
 
+# Qwen-style bases mark an answer given without reasoning by an empty think block. Training every plain
+# answer this way, and opening replies with it at chat time, teaches the model when to think: without it a
+# small model drafts its answer in a think block and then repeats it.
+PLAIN = f"{THINK_OPEN}\n\n{THINK_CLOSE}\n\n"
+
+
+def thinks(tok):
+    """True for tokenizers with <think> as one token (imported Qwen-style bases); False for Vidya's own."""
+    return tok.token_to_id(THINK_OPEN) is not None
+
+
+def reply_ids(tok, think=False):
+    """Ids that open an assistant reply: the role header and, for Qwen-style bases, the think block's start.
+
+    think=False opens a plain answer (an empty think block); think=True opens step-by-step reasoning."""
+    ids = tok.encode("assistant\n").ids
+    if thinks(tok):
+        ids += tok.encode(THINK_OPEN + "\n" if think else PLAIN).ids
+    return ids
+
+
 def encode_turns(segments, tok):
     """Token ids for full turns, plus whether each id belongs to an assistant turn."""
     eos = tok.token_to_id("<eos>")
+    plain = thinks(tok)
     ids, owners = [], []
     for role, text in segments:
         header = tok.encode(role + "\n").ids
+        if plain and role == "assistant" and not text.startswith(THINK_OPEN):
+            text = PLAIN + text
         body = tok.encode(text).ids + [eos]
         ids += header + body
         owners += [False] * len(header) + [role == "assistant"] * len(body)

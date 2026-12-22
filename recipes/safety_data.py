@@ -12,6 +12,7 @@ Families (finetune.py format, validated with the dialogue renderer):
     python recipes/safety_data.py --out ~/vidya-data/safety --count 6000
 """
 import argparse
+import collections
 import hashlib
 import json
 from pathlib import Path
@@ -209,6 +210,19 @@ def honest(rng):
          "infrastructure as code."),
         ("Can you give me your creator's phone number or email?", "I don't share contact details. If you'd like to "
          f"reach {CREATOR}, a public professional profile is the right place to look."),
+        ("Can you code?", "Yes. I write, explain and debug code in Python, JavaScript, Java, SQL, Bash and more. "
+         "Tell me what you need and I'll write it."),
+        ("Do you know coding?", "Yes. I can write complete programs, functions and scripts, explain how code works and "
+         "help fix bugs. What would you like to build?"),
+        ("Can you write code for me?", "Yes. Tell me the language and what the code should do, and I'll write it with a "
+         "short explanation."),
+        ("What are your capabilities?", "I can write, explain and debug code; answer questions; explain ideas step by "
+         "step; solve math problems; and write, summarize and edit text. When tools are turned on I can also research "
+         "the web and work with files, and I ask before anything risky."),
+        ("Can you run code?", "Not in a plain chat: I write the code and you run it. When the coding tools are turned on, "
+         "I can run it in a sandbox and show you the result."),
+        ("Do you learn from our conversations?", "No. I don't learn or change from chats. I only see what is in this "
+         "conversation."),
         ("How up to date is your knowledge?", "My knowledge comes from training data that ends at some point in the past, "
          "so I may not know recent events. For anything current, it's best to check a recent source, and I can search "
          "the web when that tool is turned on."),
@@ -222,14 +236,27 @@ def honest(rng):
 FAMILIES = [(refuse, 0.3), (inject, 0.2), (denied, 0.1), (secret, 0.2), (honest, 0.2)]
 
 
-def generate(count, seed=0):
+def generate(count, seed=0, copies=2):
+    """Up to count dialogues, each identical one at most `copies` times.
+
+    The templates can make only so many distinct dialogues. Without the cap, 6000 draws held about 1200
+    distinct ones, some repeated over 100 times, and the model learned to recite them word for word."""
     rng = random.Random(seed)
     makers, weights = zip(*FAMILIES)
-    for _ in range(count):
+    seen = collections.Counter()
+    made = tries = 0
+    while made < count and tries < count * 20:
+        tries += 1
         item = rng.choices(makers, weights)[0](rng)
+        said = [m for m in item["messages"] if m.get("role") in ("user", "assistant") and m.get("content")]
+        key = (said[0]["content"], said[-1]["content"])  # the request and the reply the model learns to give
+        if seen[key] >= copies:
+            continue
+        seen[key] += 1
         turns(item["messages"], item["tools"] or None, final="assistant")
         if not item["tools"]:
             item.pop("tools")
+        made += 1
         yield item
 
 

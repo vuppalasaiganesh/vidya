@@ -4,7 +4,7 @@ import threading
 import time
 
 from boost import final_answer, split_thinking
-from dialogue import encode_turns
+from dialogue import encode_turns, reply_ids
 from grounding import audit_answer
 from verification import verify
 from safety import has_secret, suspicious
@@ -30,7 +30,7 @@ def followup(tok, candidate, instruction):
     # The candidate stays in an assistant turn. It has no system or tool authority.
     ids, _ = encode_turns([("assistant", candidate), ("user", instruction)], tok)
     header = tok.encode("assistant\n").ids
-    return ids[len(header):] + header
+    return ids[len(header):] + reply_ids(tok)
 
 
 def request_cache(engine, ids, question, evidence, mode, limit):

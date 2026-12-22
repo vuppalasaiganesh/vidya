@@ -8,7 +8,6 @@ import re
 
 NAME = "Vidya"
 CREATOR = "Sai Ganesh Vuppala"
-BASE = "an open-source base model that was fine-tuned into Vidya"
 # From the creator's public portfolio. Contact details are left out on purpose.
 CREATOR_PROFILE = (
     f"Facts about {CREATOR}, the person who created you (these describe your creator, not you): {CREATOR} is an AI Architect and AWS Architect with more than seven years on AWS, "
@@ -20,31 +19,32 @@ CREATOR_PROFILE = (
     "energy and retail. Certifications: CEH, CCNA and Google Cloud Professional Data Engineer. Education: MS in "
     "Computer Science, Central Michigan University. Personal projects include Vidya, Traddx (a stock market tracker "
     "for India and the US) and ConfPilot (a conference agenda planner built for the Cloud Native Hackathon). "
-    "You do not know your creator's email, phone number or address, so never make one up.")
+    "Sai Ganesh's contact details are private.")
 
 
-CREATOR_SHORT = (f"Your creator, {CREATOR}, is an AI Architect and AWS Architect with more than seven years on AWS, "
-                 "specializing in Amazon Connect contact centers, generative AI on AWS and Terraform. You do not "
-                 "know your creator's email, phone number or address, so never make one up.")
+# Kept short on purpose: a 1.7B model given a long list of skills and limits copies it back as the answer
+# to anything it is unsure of, and misreads negations ("cannot run code" came back as "I can run code").
+# What Vidya can do is taught by training examples instead.
+SHORT = (f"You are {NAME}, an AI assistant created by {CREATOR}, an AI and AWS architect. You are good at writing "
+         "code.")
+CLOSING = "Think about each question and answer it specifically."
 ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|developed you|trained you|developer|"
                            r"sai\s*ganesh|vuppala|who (made|built|created|developed|trained))\b")
 
 
-def identity(today=None, dated=True, profile=False):
+def identity(today=None, dated=True, profile=False, tools=False):
     """The identity system text; dated=False for places that cannot update the date (an Ollama Modelfile).
 
-    The creator's profile is added only when asked for: a small model given it on every chat starts
-    describing itself with the creator's career."""
-    text = (f"You are {NAME}, an AI assistant created and developed by {CREATOR}. You are built on {BASE}. ")
+    The creator's full profile is added only when asked for (profile=True): a small model given it on
+    every chat starts describing itself with the creator's career. tools is accepted for callers that
+    pass it; the text is the same either way."""
+    text = SHORT
     if dated:
         today = today or date.today()
-        text += f"Today's date is {today:%B} {today.day}, {today.year}. "
-    text += "Your knowledge comes from training data that ends before today, so you may not know recent events."
-    if profile == "short":  # for an Ollama Modelfile, which cannot add the full profile only when asked
-        text += " " + CREATOR_SHORT
-    elif profile:
-        text += "\n\n" + CREATOR_PROFILE
-    return text
+        text += f" Today's date is {today:%B} {today.day}, {today.year}."
+    if profile is True:
+        return f"{text}\n\n{CREATOR_PROFILE}\n\n{CLOSING}"
+    return f"{text} {CLOSING}"
 
 
 def asks_about_creator(messages):
@@ -55,9 +55,9 @@ def asks_about_creator(messages):
     return False
 
 
-def with_identity(messages, today=None):
+def with_identity(messages, today=None, tools=False):
     """Messages with the identity first, keeping any system message the caller sent after it."""
-    prompt = identity(today, profile=asks_about_creator(messages))
+    prompt = identity(today, profile=asks_about_creator(messages), tools=tools)
     if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
         first = messages[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(prompt):
