@@ -156,7 +156,7 @@ def load_model(folder, profile, device, dtype):
     tok, eos, im_end = vidya_tokenizer(folder, cfg)
     source = Weights(folder, cfg, im_end)
     with torch.device("meta"):
-        net = architecture(cfg)(cfg)
+        net = architecture(cfg)(cfg).to(dtype)  # allocate in the target dtype: float32 would need 33 GB for 8B
     net.to_empty(device="cpu")  # RoPE tables are built in float64, which some GPUs lack
     with torch.no_grad():
         for name, param in net.named_parameters():

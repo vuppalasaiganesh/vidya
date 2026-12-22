@@ -7,6 +7,7 @@ import tempfile
 import textwrap
 import types
 import unittest
+from unittest import mock
 
 import torch
 
@@ -56,6 +57,16 @@ class OpenWeightChecks(unittest.TestCase):
         with torch.no_grad():
             diff = (ref(ids).logits[0] - net.eval()(ids)[0, :, :n]).abs().max().item()
         self.assertLess(diff, 1e-4)
+        # The empty model is allocated in the target dtype: float32 first needed 33 GB for 8B on Kaggle.
+        sizes = []
+        real = torch.nn.Module.to_empty
+        def spy(module, *a, **k):
+            sizes.append({p.dtype for p in module.parameters()})
+            return real(module, *a, **k)
+        with mock.patch.object(torch.nn.Module, "to_empty", spy):
+            half, _, _ = ow.load_model(tmp / "w", "tiny", "cpu", torch.float16)
+        self.assertEqual(sizes, [{torch.float16}])
+        self.assertEqual({p.dtype for p in half.parameters()}, {torch.float16})
         layers = ow.inject(net, 2, 4)
         self.assertEqual(sum(p.numel() for p in net.parameters() if p.requires_grad),
                          sum(lo.a.numel() + lo.b.numel() for lo in layers.values()))
