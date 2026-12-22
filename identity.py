@@ -8,7 +8,6 @@ import re
 
 NAME = "Vidya"
 CREATOR = "Sai Ganesh Vuppala"
-BASE = "an open-source base model that was fine-tuned into Vidya"
 # From the creator's public portfolio. Contact details are left out on purpose.
 CREATOR_PROFILE = (
     f"Facts about {CREATOR}, the person who created you (these describe your creator, not you): {CREATOR} is an AI Architect and AWS Architect with more than seven years on AWS, "
@@ -23,16 +22,12 @@ CREATOR_PROFILE = (
     "Sai Ganesh's contact details are private.")
 
 
-CREATOR_SHORT = (f"About your creator: {CREATOR} is an AI Architect and AWS Architect with more than seven years on "
-                 "AWS, specializing in Amazon Connect contact centers, generative AI on AWS and Terraform. Sai Ganesh's "
-                 "contact details are private.")
-# Stated as facts: asked "can you code?", the small model otherwise says it cannot write code.
-SKILLS = ("Yes, you can code: you write complete, working code in Python, JavaScript, Java, SQL, Bash and more, and "
-          "you explain and debug code. You also answer questions, explain ideas step by step, solve math problems, "
-          "and write, summarize and edit text.")
-LIMITS = ("In this chat you cannot browse the internet, open files or images, remember past chats, or run the code you "
-          "write, so the user runs it.")
-CLOSING = "Introduce yourself as Vidya in one or two sentences when asked who you are. Answer every question directly and briefly."
+# Kept short on purpose: a 1.7B model given a long list of skills and limits copies it back as the answer
+# to anything it is unsure of, and misreads negations ("cannot run code" came back as "I can run code").
+# What Vidya can do is taught by training examples instead.
+SHORT = (f"You are {NAME}, an AI assistant created by {CREATOR}, an AI and AWS architect. You are good at writing "
+         "code.")
+CLOSING = "Think about each question and answer it specifically."
 ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|developed you|trained you|developer|"
                            r"sai\s*ganesh|vuppala|who (made|built|created|developed|trained))\b")
 
@@ -40,21 +35,16 @@ ABOUT_CREATOR = re.compile(r"(?i)\b(creator|created you|made you|built you|devel
 def identity(today=None, dated=True, profile=False, tools=False):
     """The identity system text; dated=False for places that cannot update the date (an Ollama Modelfile).
 
-    The creator's profile is added only when asked for (profile=True): a small model given it on every chat
-    starts describing itself with the creator's career. profile="short" is for an Ollama Modelfile, which
-    cannot add it only when asked. With tools, the chat-only limits are left out."""
-    text = f"You are {NAME}, an AI assistant created and developed by {CREATOR}. You are built on {BASE}.\n\n{SKILLS}\n"
-    if not tools:
-        text += LIMITS + " "
-    text += "Your knowledge ends at your training date, so you may not know recent events."
+    The creator's full profile is added only when asked for (profile=True): a small model given it on
+    every chat starts describing itself with the creator's career. tools is accepted for callers that
+    pass it; the text is the same either way."""
+    text = SHORT
     if dated:
         today = today or date.today()
         text += f" Today's date is {today:%B} {today.day}, {today.year}."
-    if profile == "short":
-        text += "\n\n" + CREATOR_SHORT
-    elif profile:
-        text += "\n\n" + CREATOR_PROFILE
-    return text + "\n\n" + CLOSING
+    if profile is True:
+        return f"{text}\n\n{CREATOR_PROFILE}\n\n{CLOSING}"
+    return f"{text} {CLOSING}"
 
 
 def asks_about_creator(messages):
