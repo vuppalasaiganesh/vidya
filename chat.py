@@ -23,6 +23,7 @@ from verification import verify
 from adaptive import MODES, refine, request_cache
 from safety import STOP_FILE, has_secret, redact, suspicious
 from documents import pdf_pages
+from identity import with_identity
 from knowledge import Library
 from local_media import LocalMedia
 from local_tools import enrich, options
@@ -96,6 +97,8 @@ def request_args(body, engine, trim=False, *, smart=False, pins=None):
         raise ValueError("seed must be a non-negative integer.")
     if body.get("n", 1) != 1:
         raise ValueError("Only n=1 is supported.")
+    if isinstance(body.get("messages"), list) and body["messages"] and engine.cfg.context >= 1024:
+        body["messages"] = with_identity(body["messages"])  # who Vidya is, and today's date (not tiny pilots)
     for penalty in ("frequency_penalty", "presence_penalty"):
         if body.get(penalty, 0) != 0:
             raise ValueError(f"{penalty} is not supported; use 0.")

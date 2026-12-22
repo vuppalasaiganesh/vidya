@@ -182,7 +182,9 @@ def shared_data(p, w, args, tokenizer=None, context=None):
                     sources[path] = 10**9
         from decontaminate import Filter
         clean, fits = Filter(), fitter(tokenizer, context) if tokenizer else None
-        counts = mix(sources, w / "mixed", fits=lambda item: (fits is None or fits(item)) and clean(item))
+        from identity import claims_other_identity  # e.g. "I'm ChatGPT, made by OpenAI" in open chat data
+        counts = mix(sources, w / "mixed", fits=lambda item: (fits is None or fits(item)) and clean(item)
+                     and not claims_other_identity(item))
         return dict(counts, **{k: v for k, v in clean.counts.items() if k != "kept"})
     p.stage("mix", mixed, [w / "mixed/train.jsonl"])
 
