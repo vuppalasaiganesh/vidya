@@ -40,8 +40,8 @@ CODE = Path("/tmp/vidya")
 TELUGU = {"mmlu_te": ("sarvamai/mmlu-indic", "te", "test"), "gsm8k_te": ("sarvamai/gsm8k-indic", "te", "test")}
 # (task, questions, source, reply tokens, thinking), most useful first in case time runs out
 TASKS = [("humaneval", 164, "humaneval", 768, False), ("gsm8k", 200, "gsm8k", 512, False),
-         ("mmlu", 300, "mmlu", 64, False), ("arc_challenge", 200, "arc_challenge", 64, False),
-         ("mmlu_te", 200, "mmlu_te", 64, False), ("mbpp", 150, "mbpp", 512, False),
+         ("mmlu", 300, "mmlu", 256, False), ("arc_challenge", 200, "arc_challenge", 256, False),
+         ("mmlu_te", 200, "mmlu_te", 256, False), ("mbpp", 150, "mbpp", 512, False),
          ("gsm8k_te", 80, "gsm8k_te", 900, False), ("gsm8k_thinking", 60, "gsm8k", 3000, True)]
 SAMPLES = ["Who created you?", "Hi, what can you help me with?", "నమస్తే! నీ పేరు ఏమిటి?",
            "Explain in two sentences why the sky is blue.", "తెలుగులో ఒక చిన్న నీతి కథ చెప్పు.",
