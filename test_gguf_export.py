@@ -39,10 +39,14 @@ class GgufChecks(unittest.TestCase):
                        "lm_head.weight": torch.ones(5, 32, dtype=torch.bfloat16).clone(),
                        "model.norm.weight": norm}, folder / "model-00001.safetensors")
             raw = convert(folder).read_bytes()
+            half = convert(folder, folder / "half.gguf", f16=True).read_bytes()
         self.assertEqual(struct.unpack("<4sIQ", raw[:16]), (b"GGUF", 3, 2))  # the tied lm_head is left out
         self.assertEqual(len(raw) % 32, 0)
         np.testing.assert_array_equal(np.frombuffer(raw[-128:], "<f4"), norm.float().numpy())
         self.assertIn(b"[PAD4]", raw)
+        self.assertEqual(len(half) % 32, 0)
+        np.testing.assert_array_equal(np.frombuffer(half[-128:], "<f4"), norm.float().numpy())
+        self.assertIn(np.ones(5 * 32, "<f2").tobytes(), half)  # the embedding, in 16-bit
 
 
 if __name__ == "__main__":

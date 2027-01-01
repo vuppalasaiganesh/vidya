@@ -4,6 +4,7 @@ Ollama's direct safetensors import picks Qwen's own prompt format from the archi
 Modelfile's TEMPLATE, so Vidya is prompted in a format it was not trained on. GGUF imports use TEMPLATE.
 
     python gguf_export.py EXPORT_FOLDER            # EXPORT_FOLDER/vidya.gguf, 8-bit
+    python gguf_export.py EXPORT_FOLDER --f16      # 16-bit, for `ollama create --quantize q4_K_M`
     cd EXPORT_FOLDER && ollama create vidya -f Modelfile
 """
 import argparse
@@ -17,7 +18,7 @@ import torch
 
 U32, F32, BOOL, STRING, ARRAY = 4, 6, 7, 8, 9  # GGUF metadata types
 I32 = 5
-FLOAT, Q8 = 0, 8  # ggml tensor types
+FLOAT, HALF, Q8 = 0, 1, 8  # ggml tensor types
 ALIGN, BLOCK = 32, 32
 NORMAL, CONTROL, USER, UNUSED = 1, 3, 4, 5  # token types
 NAMES = {"input_layernorm": "attn_norm", "post_attention_layernorm": "ffn_norm",
@@ -72,7 +73,7 @@ def vocabulary(folder, size):
     return tokens, kinds, merges
 
 
-def convert(folder, out=None):
+def convert(folder, out=None, f16=False):
     folder = Path(folder)
     out = Path(out or folder / "vidya.gguf")
     cfg = json.loads((folder / "config.json").read_text())
@@ -83,7 +84,7 @@ def convert(folder, out=None):
     head = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
     eos = cfg["eos_token_id"]
     meta = [("general.architecture", STRING, "qwen3"), ("general.name", STRING, "Vidya"),
-            ("general.alignment", U32, ALIGN), ("general.file_type", U32, 7),
+            ("general.alignment", U32, ALIGN), ("general.file_type", U32, 1 if f16 else 7),
             ("general.quantization_version", U32, 2),
             ("qwen3.block_count", U32, cfg["num_hidden_layers"]),
             ("qwen3.context_length", U32, cfg["max_position_embeddings"]),
@@ -107,10 +108,14 @@ def convert(folder, out=None):
                 shape = f.get_slice(name).get_shape()
                 if name == "lm_head.weight" and cfg.get("tie_word_embeddings"):
                     continue
-                small = len(shape) == 1 or shape[-1] % BLOCK
                 count = int(np.prod(shape))
-                size = count * 4 if small else count // BLOCK * (BLOCK + 2)
-                tensors.append((path, name, shape, FLOAT if small else Q8, size))
+                if len(shape) == 1 or (shape[-1] % BLOCK and not f16):
+                    kind, size = FLOAT, count * 4
+                elif f16:
+                    kind, size = HALF, count * 2
+                else:
+                    kind, size = Q8, count // BLOCK * (BLOCK + 2)
+                tensors.append((path, name, shape, kind, size))
     info, offset = b"", 0
     for _, name, shape, kind, size in tensors:
         info += text(tensor_name(name)) + struct.pack(f"<I{len(shape)}QIQ", len(shape), *reversed(shape), kind, offset)
@@ -123,7 +128,7 @@ def convert(folder, out=None):
         for path, name, _, kind, size in tensors:  # one tensor in memory at a time
             with safe_open(path, "pt") as source:
                 x = source.get_tensor(name).to(torch.float32).numpy()
-            raw = q8(x) if kind == Q8 else x.astype("<f4").tobytes()
+            raw = q8(x) if kind == Q8 else x.astype("<f2" if kind == HALF else "<f4").tobytes()
             assert len(raw) == size, name
             f.write(raw + b"\0" * (-size % ALIGN))
     part.replace(out)
@@ -134,6 +139,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", type=Path)
     p.add_argument("--out", type=Path)
+    p.add_argument("--f16", action="store_true", help="Keep 16-bit weights, to quantize to 4-bit afterwards")
     args = p.parse_args()
-    done = convert(args.folder, args.out)
+    done = convert(args.folder, args.out, args.f16)
     print(f"{done} ({done.stat().st_size / 1e9:.1f} GB)")
