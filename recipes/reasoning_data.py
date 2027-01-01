@@ -127,12 +127,16 @@ def math_trace(rng):
             dict(role="assistant", content=answer, reasoning=f"compute returned {out.strip()}, matching the setup."),
         ]
         return _finalize(msgs, specs)
-    msgs = [
+    # Half keep the working in the think block; half show it in the reply. With it always hidden, the
+    # model learns to answer maths in one line whenever it replies without thinking, and gets it wrong.
+    final = dict(role="assistant", content=answer, reasoning=thought)
+    if rng.random() < 0.5:
+        final = dict(role="assistant", content=f"{thought}\n\n{answer}")
+    return _finalize([
         dict(role="system", content="Solve the maths problem carefully, check each step, and end with 'Answer: <value>'."),
         dict(role="user", content=question),
-        dict(role="assistant", content=answer, reasoning=thought),
-    ]
-    return _finalize(msgs)
+        final,
+    ])
 
 
 # Family 2: Multi-source Research Synthesis & Source Trust Judgment

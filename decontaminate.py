@@ -20,7 +20,8 @@ import re
 from benchmarks import CACHE, hellaswag_text
 
 N, SHORT = 13, 8
-WORD = re.compile(r"[a-z0-9]+")
+# Indian scripts too (Devanagari to Malayalam), so translated test questions are matched as well.
+WORD = re.compile(r"[a-z0-9]+|[\u0900-\u0d7f]+")
 # Benchmarks we test on (the few-shot examples come from GSM8K's train split and are not test items).
 TEST_SETS = ("hellaswag", "arc_easy", "arc_challenge", "mmlu", "gsm8k", "humaneval", "mbpp")
 
@@ -38,10 +39,10 @@ def question_texts(name, row):
         return [hellaswag_text(row["ctx"])] + [hellaswag_text(e) for e in row["endings"]]
     if name in ("arc_easy", "arc_challenge"):
         return [row["question"]] + list(row["choices"]["text"])
-    if name == "mmlu":
+    if name.startswith("mmlu"):
         return [row["question"]] + list(row["choices"])
-    if name == "gsm8k":
-        return [row["question"], row["answer"]]
+    if name.startswith("gsm8k"):
+        return [row["question"], str(row["answer"])]
     if name == "humaneval":
         return [row["prompt"], row["canonical_solution"]]
     if name == "mbpp":

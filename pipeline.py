@@ -172,10 +172,17 @@ def shared_data(p, w, args, tokenizer=None, context=None):
     p.stage("safety_data", [PY, "recipes/safety_data.py", "--out", w / "safety", "--count", args.safety],
             [w / "safety/train.jsonl"])
 
+    if args.identity:
+        p.stage("identity_data", [PY, "recipes/identity_data.py", "--out", w / "identity", "--count", args.identity],
+                [w / "identity/train.jsonl"])
+
     def mixed():
-        """Mix chat, tools, reasoning and safety into one dataset without shared prompts."""
-        sources = {}
-        for name in ("chat", "traces", "reasoning", "safety"):
+        """Mix chat, tools, reasoning, safety, identity and extra data into one dataset without shared prompts."""
+        sources = {folder / f"{split}.jsonl": 10**9 for folder in args.extra for split in ("train", "valid")
+                   if (folder / f"{split}.jsonl").exists()}
+        if len(args.extra) > len({path.parent for path in sources}):
+            raise SystemExit(f"--extra needs folders with a train.jsonl: {[str(x) for x in args.extra]}")
+        for name in ("chat", "traces", "reasoning", "safety", *(["identity"] if args.identity else [])):
             for split in ("train", "valid"):
                 path = w / name / f"{split}.jsonl"
                 if path.exists():
@@ -311,6 +318,9 @@ def main():
         s.add_argument("--traces", type=int, default=8000, help="Tool-use traces")
         s.add_argument("--reasoning", type=int, default=6000, help="Reasoning, math and research SFT dialogues")
         s.add_argument("--safety", type=int, default=6000, help="Safety dialogues")
+        s.add_argument("--identity", type=int, default=900, help="Dialogues about Vidya's name and creator (0: none)")
+        s.add_argument("--extra", type=Path, nargs="*", default=[], metavar="DIR",
+                       help="More folders with train.jsonl and valid.jsonl, e.g. from recipes/verified_math.py")
     sub.choices["grow"].add_argument("--profile", choices=("small", "base"), default="base")
     sub.choices["grow"].add_argument("--tokens", type=float, default=6e9)
     sub.choices["open"].add_argument("--profile", choices=sorted(OPEN_REPOS), default="qwen3-8b")
