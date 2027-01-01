@@ -246,7 +246,11 @@ def score(server, name, style, tasks, cache, out, budget=BUDGET, workers=8, syst
                 if time.time() > end:
                     return None
                 text, gold = question(task, rows[i])
-                reply = server.ask(name, prompt(style, text, thinking), tokens, 0.6 if thinking else 0.0)
+                try:
+                    reply = server.ask(name, prompt(style, text, thinking), tokens, 0.6 if thinking else 0.0)
+                except OSError as exc:  # leave the question out instead of losing the whole run
+                    print(f"{name} {task} {i}: no reply ({exc})", flush=True)
+                    return None
                 return dict(task=task, id=i, correct=correct(task, gold, reply["response"]), reply=reply["response"],
                             tokens=reply.get("eval_count", 0), cut=reply.get("done_reason") == "length")
             with ThreadPoolExecutor(workers) as pool:
