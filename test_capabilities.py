@@ -88,6 +88,10 @@ class OpenWeightChecks(unittest.TestCase):
             a, b = merged(ids).logits[0], tuned.eval()(ids)[0]
         self.assertLess((a - b).abs().max().item(), 0.05)  # bfloat16 storage
         self.assertGreater(len(list((tmp / "hf").glob("model-*.safetensors"))), 1)
+        full, half = (ow.adapter_deltas(adapter, "tiny", strength=s)[0] for s in (1.0, 0.5))
+        for key, delta in full.items():  # half strength lands halfway between the base and the tuned weights
+            weight = torch.zeros(delta[1].shape[0], delta[0].shape[1])
+            torch.testing.assert_close(2 * ow._apply_delta(weight, half[key]), ow._apply_delta(weight, delta))
         from transformers import PreTrainedTokenizerFast
         from dialogue import PLAIN, encode_turns, turns
         hf_tok = PreTrainedTokenizerFast.from_pretrained(tmp / "hf")

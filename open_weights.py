@@ -508,8 +508,10 @@ def prefer(args):
             break
 
 
-def adapter_deltas(adapter, profile, allow_untuned=False):
-    """{vidya weight name: (A, B, scale, m_or_None)} from a saved adapter, and its metadata."""
+def adapter_deltas(adapter, profile, allow_untuned=False, strength=1.0):
+    """{vidya weight name: (A, B, scale, m_or_None)} from a saved adapter, and its metadata.
+
+    strength below 1 merges only part of the training, keeping more of the base model's behaviour."""
     from safetensors.torch import load_file
     if not adapter:
         if not allow_untuned:
@@ -521,6 +523,9 @@ def adapter_deltas(adapter, profile, allow_untuned=False):
     state = load_file(str(adapter / "adapter.safetensors"))
     rank = meta["plan"]["rank"]
     scale = meta["plan"]["alpha"] / (math.sqrt(rank) if meta["plan"].get("rslora") else rank)
+    if strength != 1 and any(k.endswith(".m") for k in state):
+        raise SystemExit("--strength does not work with DoRA adapters.")
+    scale *= strength
     bases = {k.rsplit(".", 1)[0] for k in state}
     return {key + ".weight": (state[key + ".a"], state[key + ".b"], scale, state.get(key + ".m"))
             for key in bases}, meta
@@ -577,7 +582,8 @@ def export_hf(args):
     cfg = hf_config(args.weights, args.profile)
     tok, eos, im_end = vidya_tokenizer(args.weights, cfg)
     source = Weights(args.weights, cfg, im_end)
-    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned)
+    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned,
+                                  getattr(args, "strength", 1.0))
     out = args.out
     if out.exists():
         raise FileExistsError(out)
@@ -654,7 +660,8 @@ def export(args):
                          "or llama.cpp/Ollama builds that support it).")
     tok, _, im_end = vidya_tokenizer(args.weights, cfg)
     source = Weights(args.weights, cfg, im_end)
-    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned)
+    deltas, meta = adapter_deltas(args.adapter, args.profile, args.allow_untuned,
+                                  getattr(args, "strength", 1.0))
     out = args.out
     if out.exists():
         raise FileExistsError(out)
@@ -735,11 +742,13 @@ def main():
     e.add_argument("--precision", choices=("int4", "int8"), default="int4")
     e.add_argument("--optimize-scales", action="store_true", help="Use MSE-optimal group-64 scale search")
     e.add_argument("--allow-untuned", action="store_true")
+    e.add_argument("--strength", type=float, default=1.0, help="Share of the adapter to merge, e.g. 0.5")
     h = sub.choices["export-hf"]
     h.add_argument("--adapter", type=Path)
     h.add_argument("--out", type=Path, required=True)
     h.add_argument("--shard-gb", type=float, default=4.0)
     h.add_argument("--allow-untuned", action="store_true")
+    h.add_argument("--strength", type=float, default=1.0, help="Share of the adapter to merge, e.g. 0.5")
     args = p.parse_args()
     args.weights = args.weights.expanduser()
     if args.command == "check":

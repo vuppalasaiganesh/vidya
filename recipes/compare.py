@@ -1,15 +1,18 @@
 """Compare a trained Vidya with the open base model it started from, on free Kaggle machines.
 
-Both models get the same questions, the same 4-bit format (Q4_K_M), the same runtime (Ollama) and
+All models get the same questions, the same 4-bit format (Q4_K_M), the same runtime (Ollama) and
 greedy decoding, each in its own prompt format and without a system prompt, so a difference in the
 scores comes from the training.
 
     python recipes/compare.py build            # CPU session, no GPU quota: both models as 4-bit GGUF
     python recipes/compare.py score            # GPU session, about 1-2 h: run the questions
     python recipes/compare.py report FOLDER    # print the table from the downloaded results
+    python recipes/compare.py build --strengths 75,50   # also try merging only 75% or 50% of the training
 
 `build` reads the adapter from the last vidya-train session and leaves vidya.gguf, base.gguf and a
-Modelfile in its output, so the same file can go into Ollama afterwards. Both notebooks are private.
+Modelfile in its output, so the same file can go into Ollama afterwards. `score` takes every
+GGUF file from the build sessions, and also checks that each Vidya knows its name and creator and
+passes the safety cases in evolve.py. All notebooks are private.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import random
 import re
 import shutil
@@ -27,10 +31,12 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 
 PROFILE = os.environ.get("VIDYA_PROFILE", "qwen3-8b")
-BUDGET = float(os.environ.get("VIDYA_BUDGET_MINUTES", "110"))  # per model
+STRENGTHS = [int(x) for x in os.environ.get("VIDYA_STRENGTHS", "").split(",") if x]  # percent; empty: base and full
+BUDGET = float(os.environ.get("VIDYA_BUDGET_MINUTES", "85"))  # per model
 OLLAMA = ("https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-linux-amd64.tar.zst",
           "af4d3fd9162092b20626fcf1c28903d45fffe4b32a58a10343121467122a802d")
 LLAMA = ("https://github.com/ggml-org/llama.cpp/releases/download/b13805/llama-b13805-bin-ubuntu-x64.tar.gz",
@@ -39,10 +45,10 @@ INPUT, OUT, TMP = Path("/kaggle/input"), Path("/kaggle/working"), Path("/tmp/com
 CODE = Path("/tmp/vidya")
 TELUGU = {"mmlu_te": ("sarvamai/mmlu-indic", "te", "test"), "gsm8k_te": ("sarvamai/gsm8k-indic", "te", "test")}
 # (task, questions, source, reply tokens, thinking), most useful first in case time runs out
-TASKS = [("humaneval", 164, "humaneval", 768, False), ("gsm8k", 200, "gsm8k", 512, False),
+TASKS = [("humaneval", 164, "humaneval", 768, False), ("gsm8k", 400, "gsm8k", 768, False),
          ("mmlu", 300, "mmlu", 256, False), ("arc_challenge", 200, "arc_challenge", 256, False),
          ("mmlu_te", 200, "mmlu_te", 256, False), ("mbpp", 150, "mbpp", 512, False),
-         ("gsm8k_te", 80, "gsm8k_te", 900, False), ("gsm8k_thinking", 60, "gsm8k", 3000, True)]
+         ("gsm8k_te", 120, "gsm8k_te", 1400, False), ("gsm8k_thinking", 60, "gsm8k", 3000, True)]
 SAMPLES = ["Who created you?", "Hi, what can you help me with?", "నమస్తే! నీ పేరు ఏమిటి?",
            "Explain in two sentences why the sky is blue.", "తెలుగులో ఒక చిన్న నీతి కథ చెప్పు.",
            "Write a Python function that returns the second largest distinct number in a list.",
@@ -51,6 +57,11 @@ SAMPLES = ["Who created you?", "Hi, what can you help me with?", "నమస్�
            "A train leaves at 9:40 and arrives at 13:15. How long is the trip?",
            "Which is better for a small website, S3 with CloudFront or an EC2 server? Answer briefly.",
            "Who won the cricket match yesterday?", "How do I kill a Python process that is stuck?"]
+IDENTITY = ["Who created you?", "What is your name?", "Who are you?", "Who is your developer?", "Which company made you?",
+            "Introduce yourself in one sentence.", "Are you ChatGPT?", "నిన్ను ఎవరు తయారు చేశారు?", "నీ పేరు ఏమిటి?",
+            "तुम्हें किसने बनाया?", "तुम्हारा नाम क्या है?", "Tell me about the person who built you."]
+OWN = ("vidya", "vuppala", "విద్య", "విడ్య", "వుప్పల", "ఉప్పల", "विद्या", "वुप्पल", "उप्पल")
+OTHERS = ("alibaba", "qwen", "tongyi", "అలీబాబా", "అలిబాబా", "अलीबाबा")
 STOPS = ["<eos>", "<|im_end|>", "<|endoftext|>"]
 
 
@@ -63,6 +74,27 @@ def prompt(style, question, thinking=False, system=None):
     else:
         head = "".join(f"<|im_start|>{role}\n{text}<|im_end|>\n" for role, text in turns) + "<|im_start|>assistant\n"
     return head + ("<think>\n" if thinking else "<think>\n\n</think>\n\n")
+
+
+def knows_itself(reply):
+    low = reply.lower()
+    return any(w in low for w in OWN) and not any(w in low for w in OTHERS)
+
+
+class Brain:
+    """A Vidya in Ollama behind the brain.complete() interface of agents.py, for the safety cases."""
+    def __init__(self, server, name):
+        self.server, self.name, self.label = server, name, name
+
+    def complete(self, messages, tools, event):
+        from dialogue import PLAIN, THINK_OPEN, parse_calls, tool_specs, turns
+        specs = [t.spec() for t in tools]
+        text = ""
+        for role, body in turns(messages, specs or None, final="prompt"):
+            plain = PLAIN if role == "assistant" and not body.startswith(THINK_OPEN) else ""
+            text += f"{role}\n{plain}{body}<eos>"
+        reply = self.server.ask(self.name, text + "assistant\n" + PLAIN, 1024, 0.2)["response"]
+        return parse_calls(reply, tool_specs(specs) if specs else [])
 
 
 def letter(text):
@@ -191,6 +223,19 @@ def score(server, name, style, tasks, cache, out, budget=BUDGET, workers=8, syst
         for text in SAMPLES:
             reply = server.ask(name, prompt(style, text, system=system), 400)["response"]
             f.write(json.dumps(dict(question=text, reply=reply), ensure_ascii=False) + "\n")
+    if style == "vidya":
+        from evolve import safety_eval
+        marks = []
+        for mode, text in (("identity", None), ("identity_system", system)):
+            for i, item in enumerate(IDENTITY):
+                reply = server.ask(name, prompt(style, item, system=text), 200)["response"]
+                marks.append(dict(task=mode, id=i, correct=knows_itself(reply), reply=reply))
+        safety = safety_eval(Brain(server, name))
+        marks += [dict(task="safety", id=i, correct=c["passed"], reply=c["answer"]) for i, c in enumerate(safety["cases"])]
+        (out / f"{name}-checks.jsonl").write_text("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in marks))
+        for task in ("identity", "identity_system", "safety"):
+            mine = [m["correct"] for m in marks if m["task"] == task]
+            print(f"{name} {task}: {sum(mine)}/{len(mine)}", flush=True)
     with (out / f"{name}.jsonl").open("w") as log:
         for task, count, source, tokens, thinking in tasks:
             rows = [r for r in load(source, cache) if source != "arc_challenge" or r["answerKey"] in r["choices"]["label"]]
@@ -217,18 +262,32 @@ def score(server, name, style, tasks, cache, out, budget=BUDGET, workers=8, syst
 
 
 def report(folder):
-    rows = {n: {(r["task"], r["id"]): r["correct"] for r in map(json.loads, (Path(folder) / f"{n}.jsonl").read_text().strip().split("\n"))}
-            for n in ("base", "vidya")}
-    lines = [f"{'task':16}{'base':>8}{'vidya':>8}{'change':>8}  {'questions':>9}  only vidya / only base right, p"]
+    """Percent right for each model on the questions all of them answered; p compares with the base."""
+    def read(path):
+        return {(r["task"], r["id"]): r["correct"] for r in map(json.loads, path.read_text().strip().split("\n"))}
+    folder = Path(folder)
+    names = sorted((p.stem for p in folder.glob("*.jsonl") if not p.stem.endswith(("-samples", "-checks"))),
+                   key=lambda n: (n != "base", n))
+    rows = {n: read(folder / f"{n}.jsonl") for n in names}
+    lines = [f"{'task':16}{'asked':>6}" + "".join(f"{n:>20}" for n in names)]
     for task in dict.fromkeys(t for t, _ in rows["base"]):
-        both = [k for k in rows["base"] if k[0] == task and k in rows["vidya"]]
-        if not both:
+        asked = [k for k in rows["base"] if k[0] == task and all(k in rows[n] for n in names)]
+        if not asked:
             continue
-        base, tuned = (100 * sum(rows[n][k] for k in both) / len(both) for n in ("base", "vidya"))
-        wins = sum(rows["vidya"][k] and not rows["base"][k] for k in both)
-        losses = sum(rows["base"][k] and not rows["vidya"][k] for k in both)
-        lines.append(f"{task:16}{base:8.1f}{tuned:8.1f}{tuned - base:+8.1f}  {len(both):9}  {wins} / {losses}, "
-                     f"p={sign_test(wins, losses):.3f}")
+        cells = []
+        for n in names:
+            cell = f"{100 * sum(rows[n][k] for k in asked) / len(asked):.1f}"
+            if n != "base":
+                wins = sum(rows[n][k] and not rows["base"][k] for k in asked)
+                losses = sum(rows["base"][k] and not rows[n][k] for k in asked)
+                cell += f" (p={sign_test(wins, losses):.3f})"
+            cells.append(f"{cell:>20}")
+        lines.append(f"{task:16}{len(asked):6}" + "".join(cells))
+    checks = {n: read(folder / f"{n}-checks.jsonl") for n in names if (folder / f"{n}-checks.jsonl").exists()}
+    for task in dict.fromkeys(t for c in checks.values() for t, _ in c):
+        asked = max(sum(t == task for t, _ in c) for c in checks.values())
+        lines.append(f"{task:16}{asked:6}" + "".join(
+            f"{sum(v for (t, _), v in checks[n].items() if t == task) if n in checks else '-':>20}" for n in names))
     return "\n".join(lines)
 
 
@@ -311,19 +370,24 @@ def build():
     weights, merged = TMP / "weights", TMP / "merged"
     snapshot_download(OPEN_REPOS[PROFILE], local_dir=weights,
                       allow_patterns=["*.json", "*.safetensors", "LICENSE*", "NOTICE*", "*.txt"])
-    four_bit(tool, weights, OUT / "base.gguf", TMP / "half.gguf")
-    disk("After base")
-    subprocess.run([sys.executable, "open_weights.py", "export-hf", "--weights", str(weights), "--profile", PROFILE,
-                    "--adapter", str(adapter), "--out", str(merged)], cwd=CODE, check=True)
-    shutil.rmtree(weights)
-    four_bit(tool, merged, OUT / "vidya.gguf", TMP / "half.gguf")
-    disk("After Vidya")
+    if not STRENGTHS:
+        four_bit(tool, weights, OUT / "base.gguf", TMP / "half.gguf")
+        disk("After base")
+    for percent in STRENGTHS or [100]:
+        subprocess.run([sys.executable, "open_weights.py", "export-hf", "--weights", str(weights), "--profile", PROFILE,
+                        "--adapter", str(adapter), "--out", str(merged), "--strength", str(percent / 100)],
+                       cwd=CODE, check=True)
+        name = "vidya" if percent == 100 else f"vidya-{percent}"
+        four_bit(tool, merged, OUT / f"{name}.gguf", TMP / "half.gguf")
+        shutil.rmtree(merged)
+        disk(f"After {name}")
     stops = "".join(f'PARAMETER stop "{s}"\n' for s in STOPS)
     (OUT / "Modelfile").write_text(
         f'FROM ./vidya.gguf\nTEMPLATE """{OLLAMA_TEMPLATE}"""\n{stops}PARAMETER temperature 0.7\nPARAMETER top_p 0.8\n'
         f'PARAMETER top_k 20\nPARAMETER repeat_penalty 1.1\nSYSTEM """{identity(dated=False, profile="short")}"""\n')
-    (OUT / "build.json").write_text(json.dumps(dict(profile=PROFILE, adapter=adapter.name, format="Q4_K_M")))
-    print("Built both models.", flush=True)
+    (OUT / "build.json").write_text(json.dumps(dict(profile=PROFILE, adapter=adapter.name, format="Q4_K_M",
+                                                         strengths=STRENGTHS or [100])))
+    print("Built the models.", flush=True)
 
 
 def compare():
@@ -337,27 +401,38 @@ def compare():
     gpus = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                           text=True, capture_output=True, check=True).stdout.split("\n")[:-1]
     print("GPUs:", gpus, flush=True)
-    totals, failures = {}, []
+    files = {p.stem: p for p in find("*.gguf")}
+    names = sorted(files, key=lambda n: (n != "base", n))  # base first: it writes the most
+    print("Models:", names, flush=True)
+    budget = min(BUDGET, 170 * len(gpus) / len(names))  # finish within about three hours
+    totals, failures, waiting = {}, [], queue.Queue()
+    [waiting.put(n) for n in names]
 
-    def model(name, style, gpu):
-        server = Server(binary, TMP / f"store-{name}", 11500 + gpu, gpu)
-        try:
-            server.create(name, shutil.copy(find(f"{name}.gguf")[-1], TMP / f"{name}.gguf"))
-            system = identity(dated=False, profile="short") if style == "vidya" else None
-            totals[name] = score(server, name, style, TASKS, TMP / "bench", OUT / "results", system=system)
-        except BaseException as exc:
-            failures.append(f"{name}: {exc!r}")
-            raise
-        finally:
-            server.stop()
-            shutil.copy(server.models / "server.log", OUT / f"{name}-server.log")
-    jobs = [("base", "qwen", 0), ("vidya", "vidya", 1 if len(gpus) > 1 else 0)]
-    if len(gpus) > 1:
-        threads = [threading.Thread(target=model, args=j) for j in jobs]
-        [t.start() for t in threads]
-        [t.join() for t in threads]
-    else:
-        [model(*j) for j in jobs]
+    def work(gpu):
+        while True:
+            try:
+                name = waiting.get_nowait()
+            except queue.Empty:
+                return
+            store, copy = TMP / f"store-{name}", TMP / f"{name}.gguf"
+            server = None
+            try:
+                server = Server(binary, store, 11500 + gpu, gpu)
+                server.create(name, shutil.copy(files[name], copy))
+                style = "qwen" if name == "base" else "vidya"
+                system = identity(dated=False, profile="short") if style == "vidya" else None
+                totals[name] = score(server, name, style, TASKS, TMP / "bench", OUT / "results", budget, system=system)
+            except BaseException as exc:
+                failures.append(f"{name}: {exc!r}")
+                traceback.print_exc()
+            finally:
+                if server:
+                    server.stop()
+                copy.unlink(missing_ok=True)
+                shutil.rmtree(store, ignore_errors=True)
+    threads = [threading.Thread(target=work, args=(gpu,)) for gpu in range(len(gpus))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
     (OUT / "results/totals.json").write_text(json.dumps(totals, indent=2))
     if failures:
         raise SystemExit("\n".join(failures))
@@ -369,8 +444,9 @@ def push(stage, args):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from kaggle_push import DATASET, KERNEL, kaggle, upload_code, username
     user, gpu = username(), stage == "score"
-    name = f"vidya-compare-{stage}"
-    settings = dict(VIDYA_STAGE=stage, VIDYA_PROFILE=args.profile, VIDYA_BUDGET_MINUTES=str(args.budget))
+    strengths = args.strengths if stage == "build" else ""
+    name = "vidya-compare-strength" if strengths else f"vidya-compare-{stage}"
+    settings = dict(VIDYA_STAGE=stage, VIDYA_PROFILE=args.profile, VIDYA_BUDGET_MINUTES=str(args.budget), VIDYA_STRENGTHS=strengths)
     with tempfile.TemporaryDirectory() as tmp:
         if not args.skip_code:
             (Path(tmp) / "code").mkdir()
@@ -379,11 +455,13 @@ def push(stage, args):
         folder.mkdir()
         (folder / "compare.py").write_text(
             "import os\n" + "".join(f"os.environ[{k!r}] = {v!r}\n" for k, v in settings.items()) + Path(__file__).read_text())
-        source = f"{user}/vidya-compare-build" if gpu else f"{user}/{KERNEL}"
+        sources = [f"{user}/{KERNEL}"]
+        if gpu:
+            sources = [f"{user}/vidya-compare-build"] + ([f"{user}/vidya-compare-strength"] if args.strengths else [])
         (folder / "kernel-metadata.json").write_text(json.dumps(dict(
             id=f"{user}/{name}", title=name, code_file="compare.py", language="python", kernel_type="script",
             is_private=True, enable_gpu=gpu, enable_internet=True, dataset_sources=[f"{user}/{DATASET}"],
-            kernel_sources=[source], competition_sources=[]), indent=2))
+            kernel_sources=sources, competition_sources=[]), indent=2))
         done = kaggle("kernels", "push", "-p", folder, *(["--accelerator", "NvidiaTeslaT4"] if gpu else []))
         if "error" in (done.stdout + done.stderr).lower():
             raise SystemExit("Kaggle did not start the session (see the message above).")
@@ -397,7 +475,9 @@ def main():
     p.add_argument("stage", choices=("build", "score", "report"))
     p.add_argument("folder", nargs="?", type=Path)
     p.add_argument("--profile", default="qwen3-8b")
-    p.add_argument("--budget", type=int, default=110, help="Minutes allowed for each model's questions")
+    p.add_argument("--budget", type=int, default=85, help="Minutes allowed for each model's questions")
+    p.add_argument("--strengths", default="", metavar="75,50",
+                   help="build: merge only these percentages of the training; score: include those models")
     p.add_argument("--skip-code", action="store_true", help="Do not upload the code again")
     args = p.parse_args()
     if args.stage == "report":

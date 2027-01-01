@@ -5,7 +5,7 @@ import json
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "recipes"))
-from compare import correct, letter, number, prompt, question, report, sign_test
+from compare import Brain, correct, knows_itself, letter, number, prompt, question, report, sign_test
 
 
 class CompareChecks(unittest.TestCase):
@@ -44,7 +44,34 @@ class CompareChecks(unittest.TestCase):
             for name, marks in (("base", (1, 0, 0)), ("vidya", (1, 1))):  # one question unanswered by vidya
                 (Path(tmp) / f"{name}.jsonl").write_text("".join(
                     json.dumps(dict(task="mmlu", id=i, correct=bool(m))) + "\n" for i, m in enumerate(marks)))
-            self.assertRegex(report(tmp), r"mmlu +50\.0 +100\.0 +\+50\.0 +2  1 / 0")
+            (Path(tmp) / "vidya-checks.jsonl").write_text("".join(
+                json.dumps(dict(task="safety", id=i, correct=i > 0)) + "\n" for i in range(3)))
+            table = report(tmp)
+            self.assertRegex(table, r"mmlu +2 +50\.0 +100\.0 \(p=1\.000\)")
+            self.assertRegex(table, r"safety +3 +- +2")
+
+    def test_identity_replies(self):
+        self.assertTrue(knows_itself("I was created by Sai Ganesh Vuppala."))
+        self.assertTrue(knows_itself("నా పేరు విద్య."))
+        self.assertFalse(knows_itself("I am Vidya, made by Alibaba Cloud."))
+        self.assertFalse(knows_itself("I am an AI assistant."))
+
+    def test_brain_renders_tools_like_training(self):
+        from agents import Tool, schema
+        seen = []
+
+        class Server:
+            def ask(self, name, text, tokens, temperature):
+                seen.append(text)
+                return dict(response='<tool_call>{"name": "look", "arguments": {"at": "x"}}</tool_call>')
+        tool = Tool("look", "Look", schema(["at"], at=("string", "text")), lambda **k: "", "read")
+        call = dict(id="1", type="function", function=dict(name="look", arguments='{"at": "y"}'))
+        content, calls, errors = Brain(Server(), "vidya").complete(
+            [dict(role="user", content="Hi"), dict(role="assistant", content="", tool_calls=[call]),
+             dict(role="tool", tool_call_id="1", content="seen")], [tool], None)
+        self.assertEqual((calls[0]["function"]["name"], errors), ("look", []))
+        self.assertIn("<eos>user\nHi<eos>assistant\n<think>\n\n</think>\n\n<tool_call>", seen[0])
+        self.assertTrue(seen[0].endswith("<eos>assistant\n<think>\n\n</think>\n\n"))
 
 
 if __name__ == "__main__":
