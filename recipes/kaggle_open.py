@@ -80,6 +80,22 @@ def restore():
     (WORK / "pipeline.json").write_text(json.dumps(state, indent=2))
 
 
+def extra_data(into=Path("/tmp/extra")):
+    """Training data attached as a dataset: NAME-train.jsonl becomes /tmp/extra/NAME/train.jsonl."""
+    folders = []
+    for path in sorted(p for depth in ("*", "*/*") for p in find(f"{depth}/*-train.jsonl")):
+        name = path.name[: -len("-train.jsonl")]
+        target = into / name
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, target / "train.jsonl")
+        valid = path.with_name(f"{name}-valid.jsonl")
+        if valid.exists():
+            shutil.copy(valid, target / "valid.jsonl")
+        folders.append(target)
+    print(f"Extra training data: {[f.name for f in folders] or 'none'}", flush=True)
+    return folders
+
+
 def weights():
     from huggingface_hub import snapshot_download
     sys.path.insert(0, str(CODE))
@@ -112,6 +128,9 @@ def main():
     left = SESSION - (time.time() - BEGAN) / 60
     command = [sys.executable, "pipeline.py", "open", "--work", WORK, "--weights", folder, "--profile", PROFILE,
                "--adapt-steps", STEPS, "--session-minutes", int(left)] + (["--prefer", PREFER] if PREFER else [])
+    extra = extra_data()
+    if extra:
+        command += ["--extra", *extra]
     result = run(*command, check=False, cwd=CODE)  # a paused run still saves this session's output
     report()
     return result.returncode

@@ -22,7 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 # The CLI installed next to this Python (a virtual environment), else the one on PATH.
 CLI = str(Path(sys.executable).with_name("kaggle")) if Path(sys.executable).with_name("kaggle").exists() else "kaggle"
-KERNEL, DATASET = "vidya-train", "vidya-code"
+KERNEL, DATASET, EXTRA = "vidya-train", "vidya-code", "vidya-extra-data"
 
 
 def kaggle(*args, check=True):
@@ -60,11 +60,37 @@ def upload_code(user, folder):
         kaggle("datasets", "version", "-p", folder, "-m", "Code update", "--dir-mode", "skip")
     else:
         kaggle("datasets", "create", "-p", folder, "--dir-mode", "skip")  # private by default
-    for _ in range(60):  # Kaggle processes the upload before a notebook can attach it
-        if "ready" in kaggle("datasets", "status", f"{user}/{DATASET}", check=False).stdout:
+    ready(user, DATASET)
+
+
+def ready(user, name):
+    """Wait until Kaggle has processed the upload; a notebook cannot attach it before that."""
+    for _ in range(60):
+        if "ready" in kaggle("datasets", "status", f"{user}/{name}", check=False).stdout:
             return
         time.sleep(10)
-    raise SystemExit("The code dataset is still processing on Kaggle; try again in a few minutes with --skip-code.")
+    raise SystemExit(f"The {name} dataset is still processing on Kaggle; try again in a few minutes.")
+
+
+def upload_data(user, folder, sources):
+    """Send extra training data as a private dataset: DIR/train.jsonl becomes DIR-train.jsonl.
+
+    The files sit flat in the dataset, because Kaggle's uploader skips subfolders.
+    """
+    import shutil
+    for source in sources:
+        source = Path(source).expanduser()
+        if not (source / "train.jsonl").exists():
+            raise SystemExit(f"{source} has no train.jsonl")
+        for split in ("train", "valid"):
+            if (source / f"{split}.jsonl").exists():
+                shutil.copy(source / f"{split}.jsonl", folder / f"{source.name}-{split}.jsonl")
+    (folder / "dataset-metadata.json").write_text(json.dumps(dict(
+        title=EXTRA, id=f"{user}/{EXTRA}", licenses=[dict(name="other")])))
+    exists = kaggle("datasets", "status", f"{user}/{EXTRA}", check=False).returncode == 0
+    kaggle("datasets", "version" if exists else "create", "-p", folder,
+           *(["-m", "Data update"] if exists else []), "--dir-mode", "skip")
+    ready(user, EXTRA)
 
 
 def push(user, args, folder):
@@ -75,7 +101,7 @@ def push(user, args, folder):
     (folder / "vidya_train.py").write_text(prelude + runner)
     meta = dict(id=f"{user}/{KERNEL}", title=KERNEL, code_file="vidya_train.py", language="python",
                 kernel_type="script", is_private=True, enable_gpu=True, enable_internet=True,
-                machine_shape="NvidiaTeslaT4", dataset_sources=[f"{user}/{DATASET}"],
+                machine_shape="NvidiaTeslaT4", dataset_sources=[f"{user}/{DATASET}"] + args.data_sources,
                 kernel_sources=[f"{user}/{KERNEL}"] if args.continue_ else [], competition_sources=[])
     (folder / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     result = kaggle("kernels", "push", "-p", folder, "--accelerator", "NvidiaTeslaT4")
@@ -94,6 +120,8 @@ def main():
     p.add_argument("--continue", dest="continue_", action="store_true",
                    help="Attach the previous session's output so training continues")
     p.add_argument("--skip-code", action="store_true", help="Do not upload the code again")
+    p.add_argument("--data", type=Path, nargs="*", default=[], metavar="DIR",
+                   help="Folders with train.jsonl to train on as well, e.g. from recipes/verified_math.py")
     p.add_argument("--status", action="store_true")
     p.add_argument("--download", type=Path, metavar="OUT")
     args = p.parse_args()
@@ -110,6 +138,12 @@ def main():
             code = Path(tmp) / "code"
             code.mkdir()
             upload_code(user, code)
+        if args.data:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            upload_data(user, data, args.data)
+        args.data_sources = ([f"{user}/{EXTRA}"]
+                             if kaggle("datasets", "status", f"{user}/{EXTRA}", check=False).returncode == 0 else [])
         kernel = Path(tmp) / "kernel"
         kernel.mkdir()
         push(user, args, kernel)

@@ -97,6 +97,29 @@ class CheckedMaths(unittest.TestCase):
             self.assertIn("en-1", (tmp / "out/answers-earlier.jsonl").read_text())
 
 
+class KaggleExtraData(unittest.TestCase):
+    """The flat files of the attached dataset become folders pipeline.py --extra can read."""
+
+    def test_flat_files_become_folders(self):
+        import kaggle_open
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "in/vidya-extra-data").mkdir(parents=True)
+            for name in ("maths-train.jsonl", "maths-valid.jsonl", "solutions-train.jsonl"):
+                (tmp / "in/vidya-extra-data" / name).write_text('{"messages": []}\n', encoding="utf-8")
+            old = kaggle_open.INPUT
+            kaggle_open.INPUT = tmp / "in"
+            try:
+                found = kaggle_open.extra_data(tmp / "extra")
+            finally:
+                kaggle_open.INPUT = old
+            self.assertEqual([f.name for f in found], ["maths", "solutions"])
+            self.assertTrue((tmp / "extra/maths/valid.jsonl").exists())
+            self.assertFalse((tmp / "extra/solutions/valid.jsonl").exists())
+            for folder in found:  # what pipeline.py's mix stage needs
+                self.assertTrue((folder / "train.jsonl").exists())
+
+
 class TeluguOverlap(unittest.TestCase):
     def test_telugu_test_questions_are_matched(self):
         question = "రవి దగ్గర పది మామిడి పండ్లు ఉన్నాయి అతను మూడు పండ్లు సీతకు ఇచ్చాడు ఇంకా రెండు పండ్లు గీతకు ఇచ్చాడు అతని దగ్గర ఎన్ని మిగిలాయి"
