@@ -178,15 +178,18 @@ import json, os, sys, time
 from vllm import LLM, SamplingParams
 source, out, model, until = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 rows = [json.loads(x) for x in open(source, encoding="utf-8")]
-llm = LLM(model, dtype="half", max_model_len=2048, gpu_memory_utilization=0.92, max_num_seqs=64, enforce_eager=True)
-settings = SamplingParams(temperature=0.5, top_p=0.9, n=2, max_tokens=1300, stop=["<|im_end|>", "<|endoftext|>"], seed=7)
+llm = LLM(model, dtype="half", max_model_len=3072, gpu_memory_utilization=0.92, max_num_seqs=64, enforce_eager=True)
+def settings(row):
+    telugu = row["id"].startswith("te")
+    return SamplingParams(temperature=0.5, top_p=0.9, n=3 if telugu else 2,
+                          max_tokens=2400 if telugu else 1300, stop=["<|im_end|>", "<|endoftext|>"], seed=7)
 with open(out, "w", encoding="utf-8") as sink:
     for i in range(0, len(rows), 128):
         began = time.time()
         if began > until:
             break
         part = rows[i:i + 128]
-        done = llm.generate([r["prompt"] for r in part], settings, use_tqdm=False)
+        done = llm.generate([r["prompt"] for r in part], [settings(r) for r in part], use_tqdm=False)
         for r, d in zip(part, done):
             sink.write(json.dumps(dict(id=r["id"], replies=[o.text for o in d.outputs if o.finish_reason == "stop"]), ensure_ascii=False) + "\\n")
         sink.flush()
