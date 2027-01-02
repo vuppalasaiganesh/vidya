@@ -446,7 +446,7 @@ def compare():
 # On this computer -------------------------------------------------------------
 def push(stage, args):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from kaggle_push import DATASET, KERNEL, kaggle, upload_code, username
+    from kaggle_push import DATASET, kaggle, upload_code, username
     user, gpu = username(), stage == "score"
     strengths = args.strengths if stage == "build" else ""
     name = "vidya-compare-strength" if strengths else f"vidya-compare-{stage}"
@@ -459,7 +459,7 @@ def push(stage, args):
         folder.mkdir()
         (folder / "compare.py").write_text(
             "import os\n" + "".join(f"os.environ[{k!r}] = {v!r}\n" for k, v in settings.items()) + Path(__file__).read_text())
-        sources = [f"{user}/{KERNEL}"]
+        sources = [f"{user}/{args.train_kernel}"]
         if gpu:
             sources = [f"{user}/vidya-compare-build"] + ([f"{user}/vidya-compare-strength"] if args.strengths else [])
         (folder / "kernel-metadata.json").write_text(json.dumps(dict(
@@ -483,6 +483,7 @@ def main():
     p.add_argument("--strengths", default="", metavar="75,50",
                    help="build: merge only these percentages of the training; score: include those models")
     p.add_argument("--skip-code", action="store_true", help="Do not upload the code again")
+    p.add_argument("--train-kernel", default="vidya-train", help="Notebook whose output holds the trained adapter")
     args = p.parse_args()
     if args.stage == "report":
         if not args.folder:

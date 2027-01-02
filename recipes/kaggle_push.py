@@ -94,21 +94,22 @@ def upload_data(user, folder, sources):
 
 
 def push(user, args, folder):
+    kernel = args.kernel
     settings = dict(VIDYA_PROFILE=args.profile, VIDYA_STEPS=str(args.steps), VIDYA_PREFER=str(args.prefer),
                     VIDYA_SESSION_MINUTES=str(args.session_minutes))
     prelude = "import os\n" + "".join(f"os.environ.setdefault({k!r}, {v!r})\n" for k, v in settings.items())
     runner = (ROOT / "recipes" / "kaggle_open.py").read_text()
     (folder / "vidya_train.py").write_text(prelude + runner)
-    meta = dict(id=f"{user}/{KERNEL}", title=KERNEL, code_file="vidya_train.py", language="python",
+    meta = dict(id=f"{user}/{kernel}", title=kernel, code_file="vidya_train.py", language="python",
                 kernel_type="script", is_private=True, enable_gpu=True, enable_internet=True,
                 machine_shape="NvidiaTeslaT4", dataset_sources=[f"{user}/{DATASET}"] + args.data_sources,
-                kernel_sources=[f"{user}/{KERNEL}"] if args.continue_ else [], competition_sources=[])
+                kernel_sources=[f"{user}/{kernel}"] if args.continue_ else [], competition_sources=[])
     (folder / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
     result = kaggle("kernels", "push", "-p", folder, "--accelerator", "NvidiaTeslaT4")
     if "error" in (result.stdout + result.stderr).lower():  # the CLI reports some refusals with exit code 0
         raise SystemExit("Kaggle did not start the session (see the message above).")
-    print(f"\nStarted. Watch it at https://www.kaggle.com/code/{user}/{KERNEL} "
-          "or run: python recipes/kaggle_push.py --status")
+    print(f"\nStarted. Watch it at https://www.kaggle.com/code/{user}/{kernel} "
+          f"or run: python recipes/kaggle_push.py --status --kernel {kernel}")
 
 
 def main():
@@ -122,16 +123,18 @@ def main():
     p.add_argument("--skip-code", action="store_true", help="Do not upload the code again")
     p.add_argument("--data", type=Path, nargs="*", default=[], metavar="DIR",
                    help="Folders with train.jsonl to train on as well, e.g. from recipes/verified_math.py")
+    p.add_argument("--kernel", default=KERNEL,
+                   help="Notebook to run in. A new name keeps an earlier run's output, which a push replaces.")
     p.add_argument("--status", action="store_true")
     p.add_argument("--download", type=Path, metavar="OUT")
     args = p.parse_args()
     user = username()
     if args.status:
-        kaggle("kernels", "status", f"{user}/{KERNEL}")
+        kaggle("kernels", "status", f"{user}/{args.kernel}")
         return
     if args.download:
         args.download.mkdir(parents=True, exist_ok=True)
-        kaggle("kernels", "output", f"{user}/{KERNEL}", "-p", args.download)
+        kaggle("kernels", "output", f"{user}/{args.kernel}", "-p", args.download)
         return
     with tempfile.TemporaryDirectory() as tmp:
         if not args.skip_code:
