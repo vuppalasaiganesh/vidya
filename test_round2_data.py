@@ -81,6 +81,22 @@ class CheckedMaths(unittest.TestCase):
         self.assertTrue(all(len(m["content"].split("\n\n")) >= 3 for m in shown))
 
 
+    def test_a_second_session_skips_what_was_already_answered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "in/run-1").mkdir(parents=True)
+            (tmp / "in/run-1/answers.jsonl").write_text(json.dumps(dict(id="en-1", replies=["a"])) + "\n")
+            (tmp / "out").mkdir()
+            old = maths.INPUT
+            maths.INPUT = tmp / "in"
+            try:
+                before = maths.earlier(tmp / "out")
+            finally:
+                maths.INPUT = old
+            self.assertEqual(list(before), ["en-1"])
+            self.assertIn("en-1", (tmp / "out/answers-earlier.jsonl").read_text())
+
+
 class TeluguOverlap(unittest.TestCase):
     def test_telugu_test_questions_are_matched(self):
         question = "రవి దగ్గర పది మామిడి పండ్లు ఉన్నాయి అతను మూడు పండ్లు సీతకు ఇచ్చాడు ఇంకా రెండు పండ్లు గీతకు ఇచ్చాడు అతని దగ్గర ఎన్ని మిగిలాయి"

@@ -198,6 +198,19 @@ with open(out, "w", encoding="utf-8") as sink:
 '''
 
 
+def earlier(out):
+    """Answers from this notebook's previous run, attached as its own input, so none is asked twice."""
+    done = {}
+    for path in sorted(INPUT.glob("*/answers*.jsonl")) if INPUT.exists() else []:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                done[json.loads(line)["id"]] = line
+    if done:  # kept on disk in case this session stops before it merges them
+        (out / "answers-earlier.jsonl").write_text("\n".join(done.values()) + "\n", encoding="utf-8")
+    print(f"{len(done)} questions were answered in an earlier run", flush=True)
+    return done
+
+
 def answers():
     """Two workers, one on each T4, until the questions or the minutes run out."""
     began = time.time()
@@ -205,7 +218,8 @@ def answers():
     tmp.mkdir(exist_ok=True)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "vllm", "pyarrow"], check=True)
     print(f"Installed in {(time.time() - began) / 60:.1f} min", flush=True)
-    rows = questions(tmp)
+    before = earlier(out)
+    rows = [q for q in questions(tmp) if q["id"] not in before]
     for r in rows:
         r["prompt"] = (f"<|im_start|>user\n{r['question']}\n\n{INSTRUCT[r['language']]}<|im_end|>\n"
                        "<|im_start|>assistant\n<think>\n\n</think>\n\n")
@@ -224,6 +238,8 @@ def answers():
     codes = [j.wait() for j in jobs]
     asked, count, right = {r["id"]: r for r in rows}, Counter(), Counter()
     with (out / "answers.jsonl").open("w", encoding="utf-8") as sink:
+        for line in before.values():
+            sink.write(line + "\n")
         for g in range(gpus):
             part = out / f"answers-{g}.jsonl"
             for line in part.read_text(encoding="utf-8").splitlines() if part.exists() else []:
@@ -233,6 +249,7 @@ def answers():
                 right[q["language"]] += any(good_answer(t, q["answer"], q["language"]) for t in r["replies"])
                 sink.write(line + "\n")
             part.unlink(missing_ok=True)
+    (out / "answers-earlier.jsonl").unlink(missing_ok=True)
     print("Answered", dict(count), "with a checked answer", dict(right), f"in {(time.time() - began) / 60:.0f} min", flush=True)
     if any(codes) or not count:
         raise SystemExit(f"Worker exit codes {codes}")
@@ -247,8 +264,8 @@ def push(minutes):
                                               f"os.environ['VIDYA_ANSWER_MINUTES'] = '{minutes}'\n" + Path(__file__).read_text())
         (Path(tmp) / "kernel-metadata.json").write_text(json.dumps(dict(
             id=f"{user}/{KERNEL}", title=KERNEL, code_file="answers.py", language="python", kernel_type="script",
-            is_private=True, enable_gpu=True, enable_internet=True, dataset_sources=[], kernel_sources=[],
-            competition_sources=[]), indent=2))
+            is_private=True, enable_gpu=True, enable_internet=True, dataset_sources=[],
+            kernel_sources=[f"{user}/{KERNEL}"], competition_sources=[]), indent=2))
         done = kaggle("kernels", "push", "-p", tmp, "--accelerator", "NvidiaTeslaT4")
         if "error" in (done.stdout + done.stderr).lower():
             raise SystemExit("Kaggle did not start the session (see the message above).")
