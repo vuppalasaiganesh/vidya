@@ -27,7 +27,7 @@ import tempfile
 import time
 import urllib.request
 
-CODE = Path("/tmp/vidya")
+CODE, INPUT = Path("/tmp/vidya"), Path("/kaggle/input")
 if "__file__" in globals() and not os.environ.get("VIDYA_ANSWERS"):
     CODE = Path(__file__).resolve().parents[1]
 HF = "https://huggingface.co/datasets/"
