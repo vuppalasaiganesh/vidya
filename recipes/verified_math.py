@@ -255,7 +255,7 @@ def answers():
         raise SystemExit(f"Worker exit codes {codes}")
 
 
-def push(minutes):
+def push(minutes, accelerator):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from kaggle_push import kaggle, username
     user = username()
@@ -266,7 +266,7 @@ def push(minutes):
             id=f"{user}/{KERNEL}", title=KERNEL, code_file="answers.py", language="python", kernel_type="script",
             is_private=True, enable_gpu=True, enable_internet=True, dataset_sources=[],
             kernel_sources=[f"{user}/{KERNEL}"], competition_sources=[]), indent=2))
-        done = kaggle("kernels", "push", "-p", tmp, "--accelerator", "NvidiaTeslaT4")
+        done = kaggle("kernels", "push", "-p", tmp, "--accelerator", accelerator)
         if "error" in (done.stdout + done.stderr).lower():
             raise SystemExit("Kaggle did not start the session (see the message above).")
     print(f"\nStarted: https://www.kaggle.com/code/{user}/{KERNEL}")
@@ -282,9 +282,11 @@ def main():
     p.add_argument("--files", nargs="+", default=[OPENR1.format(i) for i in range(3)], help="solutions: OpenR1 parquet files")
     p.add_argument("--answers", type=Path, help="collect: answers.jsonl from the Kaggle session")
     p.add_argument("--minutes", type=int, default=150, help="answers: session length")
+    p.add_argument("--accelerator", default="NvidiaTeslaT4",
+                   help="answers: Kaggle machine. NvidiaTeslaT4 means T4 x2, which queues longest.")
     args = p.parse_args()
     if args.stage == "answers":
-        return push(args.minutes)
+        return push(args.minutes, args.accelerator)
     if not args.out or (args.stage == "collect" and not args.answers):
         p.error(f"{args.stage} needs --out" + (" and --answers" if args.stage == "collect" else ""))
     folder = Path.home() / ".cache/vidya-maths"
